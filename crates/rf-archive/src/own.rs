@@ -480,7 +480,16 @@ mod hold_tests {
 
 #[cfg(test)]
 mod room_tests {
-    use super::room;
+    use super::{BIG, big_files, room};
+
+    #[test]
+    fn only_big_files_on_the_whole_go_one_by_one() {
+        assert!(big_files(12 * (2 << 30), 12));
+        assert!(big_files(BIG, 1));
+        assert!(!big_files(BIG - 1, 1));
+        assert!(!big_files(2 << 30, 10_000), "many small files keep the threads");
+        assert!(!big_files(0, 0));
+    }
 
     #[test]
     fn refuses_only_when_it_is_known_not_to_fit() {
@@ -492,12 +501,22 @@ mod room_tests {
     }
 }
 
+/// From this average size on, the files of a ZIP on a hard disk are unpacked one at a time.
+const BIG: u64 = 32 << 20;
+
+/// Whether the files wanted are big ones on the whole.
+fn big_files(total: u64, files: u64) -> bool {
+    files > 0 && total / files >= BIG
+}
+
 /// Extracts with rarchive: members decode in parallel (low priority, so the machine stays
 /// responsive) and go straight to their files; this thread reports progress and relays
-/// cancellation.
+/// cancellation. `zip` is the archive's own path when it is a ZIP.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn extract(
     a: rarchive::Archive,
     rar: bool,
+    zip: Option<&Path>,
     dest: &Path,
     only: &crate::Only,
     collision: &crate::collision::CollisionFilter,
@@ -507,6 +526,8 @@ pub(crate) fn extract(
     let names = names::Names::of(&a);
     // Validate every name before writing anything.
     let (mut total, mut small) = (0u64, 0usize);
+    // stored and Deflate members only: one thread unpacks those faster than a hard disk writes
+    let (mut files, mut quick) = (0u64, true);
     let mut new_dirs = std::collections::HashSet::new();
     for e in a.entries() {
         let rel = sanitize(&names.of_entry(e))?;
@@ -518,6 +539,8 @@ pub(crate) fn extract(
         if !e.is_dir && rel.as_deref().is_some_and(|r| only.wants(r)) {
             total += e.size;
             small += (e.size <= parwrite::SMALL) as usize;
+            files += 1;
+            quick &= matches!(e.method, 0 | 8);
         }
     }
     std::fs::create_dir_all(dest).with_context(|| crate::tr::tr("Klasör oluşturulamadı: {path}").replace("{path}", &dest.display().to_string()))?;
@@ -568,13 +591,18 @@ pub(crate) fn extract(
         progress(Progress { done_bytes: sh.done.load(Ordering::Relaxed), total_bytes: total, current });
         sh.reporting.store(0, Ordering::Relaxed);
     };
+    // (issue 6933) every member of a ZIP can be unpacked on its own, so a ZIP of videos had a file per processor thread being read
+    // and written at once: on a hard disk the head goes back and forth between all of them. Many small files keep the threads,
+    // and so do RAR and 7z, whose decoding needs them.
+    let one_by_one = quick && big_files(total, files) && zip.is_some_and(|z| crate::direct::spinning(z) || crate::direct::spinning(dest));
+    let threads = if one_by_one { 1 } else { rarchive::threads() };
     // a solid archive decodes on one thread, which would also create every file, one by one
     let pool = (a.is_solid() && small > 1).then(|| parwrite::ParWriter::new(parwrite::threads().min(small), sh.direct));
     let result = std::thread::scope(|s| {
         let (tx, rx) = std::sync::mpsc::channel();
         let (a, sh) = (&a, &sh);
         s.spawn(move || {
-            let mut r = a.extract_parallel(rarchive::threads(), || DiskSink { sh, open: None, pool: pool.as_ref(), small: None, link: None });
+            let mut r = a.extract_parallel(threads, || DiskSink { sh, open: None, pool: pool.as_ref(), small: None, link: None });
             if let Some(pool) = pool {
                 if r.is_err() {
                     pool.abandon();
