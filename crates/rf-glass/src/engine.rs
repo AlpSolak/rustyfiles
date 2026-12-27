@@ -1220,6 +1220,11 @@ impl Engine {
                         unsafe {
                             let _ = DwmFlush();
                         }
+                        // Discard any mirror frame captured before this window's exclusion committed so static
+                        // islands cannot keep their own plain fill as the glass backdrop (#3394).
+                        for m in self.mons.values_mut() {
+                            m.resume();
+                        }
                     }
                 }
                 let w = self.wins.entry(hwnd).or_insert_with(|| Win::new(hwnd, opts));
@@ -1847,8 +1852,12 @@ impl Engine {
         } else {
             log::warn!("glass: screen capture through Desktop Duplication, rustyfiles windows are hidden from screenshots and recordings ({why})");
         }
-        self.mode = CaptureMode::Affinity;
         set_mode(CaptureMode::Affinity);
+        self.finish_use_affinity(failure);
+    }
+
+    fn finish_use_affinity(&mut self, failure: bool) {
+        self.mode = CaptureMode::Affinity;
         self.session_retry = failure.then(|| SessionRetry::new(Instant::now()));
         if failure {
             log::info!("glass: a capture session will be tried again in {} s, and every {} s after the first minutes", super::retry::PAUSES[0].as_secs(), super::retry::LAST_PAUSE.as_secs());
@@ -1862,6 +1871,11 @@ impl Engine {
         }
         for h in super::extras_snapshot() {
             let _ = super::set_affinity(h, true);
+        }
+        // Flush DWM so newly applied exclusions commit before sync_monitors() opens Desktop Duplication
+        // and captures the first frame (#3394).
+        unsafe {
+            let _ = DwmFlush();
         }
         if self.reveal.is_none() {
             self.reveal = AffinityReveal::start();
@@ -3253,5 +3267,59 @@ mod tests {
         assert!(!e.wins.contains_key(&live));
         assert_eq!(super::super::state(live), GlassState::Failed("creating the composition target: real error".into()));
         super::super::forget(live);
+    }
+
+    fn primary_dup_monitor(has_image: bool) -> Option<(isize, Monitor)> {
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+        let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1().ok()? };
+        let adapter = unsafe { factory.EnumAdapters1(0).ok()? };
+        let luid = unsafe { adapter.GetDesc1().ok()? }.AdapterLuid;
+        let output = unsafe { adapter.EnumOutputs(0).ok()? };
+        let hmon = unsafe { output.GetDesc().ok()? }.Monitor.0 as isize;
+        let mut mon = unsafe { Monitor::open(hmon, luid).ok()? };
+        if let Monitor::Dup(ref mut d) = mon {
+            d.has_image = has_image;
+        }
+        Some((hmon, mon))
+    }
+
+    /// Attaching a new window while Desktop Duplication is active must resume existing DupMonitors so a stale
+    /// pre-exclusion mirror cannot be reused as the new window's backdrop (#3394).
+    #[test]
+    fn attaching_a_new_window_in_affinity_mode_resumes_existing_dup_monitors() {
+        let Some((hmon, mon)) = primary_dup_monitor(true) else { return };
+        let mut e = idle_engine(CaptureMode::Affinity);
+        e.mons.insert(hmon, mon);
+        assert!(e.mons[&hmon].has_image());
+
+        // New window attaches while Affinity is active and not revealing: monitor must be resumed (has_image cleared).
+        e.command(Cmd::Attach { hwnd: 0x7e57_3394, opts: GlassOptions::window(true) });
+        assert!(!e.mons[&hmon].has_image(), "new attach must invalidate pre-exclusion dup mirror");
+
+        // Re-attaching an already-known window (is_new == false) must not churn the monitor.
+        if let Some(Monitor::Dup(d)) = e.mons.get_mut(&hmon) {
+            d.has_image = true;
+        }
+        e.command(Cmd::Attach { hwnd: 0x7e57_3394, opts: GlassOptions::window(false) });
+        assert!(e.mons[&hmon].has_image(), "updating an existing window must not reset dup mirror");
+
+        // While revealing for snip capture, attaching must not flush or resume.
+        e.reveal_until = Some(Instant::now() + Duration::from_secs(1));
+        e.command(Cmd::Attach { hwnd: 0x7e57_3395, opts: GlassOptions::window(true) });
+        assert!(e.mons[&hmon].has_image(), "attach during reveal must leave dup mirror alone");
+    }
+
+    /// Switching to Desktop Duplication clears existing monitors and switches to Affinity mode before any new capture opens (#3394).
+    #[test]
+    fn use_affinity_clears_monitors_and_switches_mode() {
+        let mut e = idle_engine(CaptureMode::Session);
+        if let Some((hmon, mon)) = primary_dup_monitor(true) {
+            e.mons.insert(hmon, mon);
+            assert!(!e.mons.is_empty());
+        }
+        e.finish_use_affinity(false);
+        assert_eq!(e.mode, CaptureMode::Affinity);
+        assert!(e.mons.is_empty(), "existing monitors must be cleared before reopening under Affinity");
+        assert!(e.session_retry.is_none());
     }
 }
