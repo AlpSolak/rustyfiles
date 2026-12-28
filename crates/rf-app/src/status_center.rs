@@ -1861,7 +1861,8 @@ pub fn resume_job(cx: &mut App, job: rf_win::fastcopy::Interrupted) {
         noted.note(job.kind, &job.sources, &job.dest);
         t.limit.store(limit, Ordering::Relaxed);
         rf_win::fastcopy::resume(&job.journal, t).inspect_err(|e| {
-            away.store(e.is::<rf_win::fastcopy::SourceAway>() || e.is::<rf_win::fastcopy::Disconnected>(), Ordering::Relaxed)
+            use rf_win::fastcopy::{Disconnected, OtherDrive, SourceAway};
+            away.store(e.is::<SourceAway>() || e.is::<Disconnected>() || e.is::<OtherDrive>(), Ordering::Relaxed)
         })
     }, Some(on_done)));
 }

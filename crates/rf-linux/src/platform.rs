@@ -1493,6 +1493,18 @@ pub mod fastcopy {
     }
     impl std::error::Error for Disconnected {}
 
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct OtherDrive {
+        pub side: Side,
+        pub at: PathBuf,
+    }
+    impl std::fmt::Display for OtherDrive {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "{} is not what the job started with; the job is kept", self.at.display())
+        }
+    }
+    impl std::error::Error for OtherDrive {}
+
     pub fn on_wsl(_p: &Path) -> bool { false }
     pub fn set_journal_dir(_dir: PathBuf) {}
     pub fn interrupted() -> Vec<Interrupted> { Vec::new() }

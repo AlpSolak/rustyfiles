@@ -1530,6 +1530,16 @@ fn journal_start(kind: Transfer, rename: bool, verify: Verify, sources: &[PathBu
         for j in &p.jobs {
             w.record(&["J", if j.op == Op::Copy { "c" } else { "r" }, b(j.replace), &j.size.to_string(), &ps(&j.src), &ps(&j.dst)])?;
         }
+        let mut seen = HashSet::new();
+        let from = sources.iter().map(|s| ("s", s.parent().unwrap_or(s))).filter(|(_, d)| seen.insert(*d));
+        for (side, dir) in from.chain([("d", dest)]) {
+            w.record(&["V", side, &ps(dir), &volume_number(dir).to_string()])?;
+        }
+        for i in samples(p.jobs.iter().enumerate().filter(|(_, j)| j.op == Op::Copy).map(|(i, _)| i).collect()) {
+            if let Some((size, date)) = size_and_date(&p.jobs[i].src) {
+                w.record(&["K", &i.to_string(), &size.to_string(), &date.to_string()])?;
+            }
+        }
         w.record(&["P"])?;
         w.sync()
     })();
@@ -1625,6 +1635,95 @@ impl std::fmt::Display for SourceAway {
 }
 
 impl std::error::Error for SourceAway {}
+
+/// An interrupted job finds another drive, or other files, where its source or its destination was: a second camera card in the same
+/// reader has the same letter, and often the same names. Nothing was changed and the job is kept for the right one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OtherDrive {
+    pub side: Side,
+    /// The folder (or the drive) that is not the same any more.
+    pub at: PathBuf,
+}
+
+impl std::fmt::Display for OtherDrive {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} is not what the job started with; the job is kept", self.at.display())
+    }
+}
+
+impl std::error::Error for OtherDrive {}
+
+/// The number of the volume `dir` is on, for telling a drive from another one at the same letter. 0: unknown, or a share, whose
+/// server may give it another number.
+fn volume_number(dir: &Path) -> u32 {
+    if crate::drives::is_network_path(dir) { 0 } else { volume_serial(dir).unwrap_or(0) }
+}
+
+/// Up to eight of `all`, spread over the whole list.
+fn samples<T: Clone>(all: Vec<T>) -> Vec<T> {
+    let n = all.len().min(8);
+    (0..n).map(|k| all[k * all.len() / n].clone()).collect()
+}
+
+/// A file's size and its date in seconds.
+fn size_and_date(p: &Path) -> Option<(u64, i64)> {
+    let m = std::fs::metadata(exact(p)).ok()?;
+    let date = m.modified().ok()?.duration_since(SystemTime::UNIX_EPOCH).map_or_else(|e| -(e.duration().as_secs() as i64), |d| d.as_secs() as i64);
+    Some((m.len(), date))
+}
+
+/// The one of `folders` (each with its volume's number when the job began) that is another drive now. `files`: some files of the job
+/// with the size, and for a source the date, each had. Mostly the same files are the same drive, whatever its number: some virtual
+/// drives get a new one each time they are mounted. Mostly other files are another drive, though a cloned card has the same number. A
+/// single changed file says nothing: the user may have worked on it.
+fn swapped(folders: &[(PathBuf, u32)], files: &[(PathBuf, u64, Option<i64>)]) -> Option<PathBuf> {
+    let same: Vec<Option<bool>> = files
+        .iter()
+        .map(|(p, size, date)| match (size_and_date(p), date) {
+            // (2 s of slack for FAT)
+            (Some((s, d)), Some(date)) => Some(s == *size && d.abs_diff(*date) <= 2),
+            (Some((s, _)), None) => Some(s == *size),
+            // a file removed from the source is not another file; a finished copy that is not there is
+            (None, date) => date.is_none().then_some(false),
+        })
+        .collect();
+    let other = |(dir, number): &&(PathBuf, u32)| {
+        let count = |want: bool| files.iter().zip(&same).filter(|((p, ..), s)| **s == Some(want) && p.starts_with(dir)).count();
+        let (same, changed) = (count(true), count(false));
+        if changed > same && changed > 1 {
+            return true;
+        }
+        let now = volume_number(dir);
+        changed >= same && *number != 0 && now != 0 && now != *number
+    };
+    folders.iter().find(other).map(|(dir, _)| dir.clone())
+}
+
+/// Stops the job in `l` when its source or its destination is another drive now ([`swapped`]). A journal of an older version has no
+/// numbers and is carried on as before.
+///
+/// WHY: with another card in the reader, "Try again" took the rest of the files from it and said that the copy was complete. A move
+/// also removed them from that card.
+fn right_drives(l: &Loaded, jobs: &[Job], finished: &HashSet<usize>) -> anyhow::Result<()> {
+    let number = |s: &String| s.parse::<i64>().unwrap_or(0);
+    let known: Vec<_> = l.records.iter().filter(|r| r[0] == "K" && r.len() == 4).collect();
+    let from = known.iter().filter_map(|r| Some((jobs.get(r[1].parse::<usize>().ok()?)?.src.clone(), number(&r[2]) as u64, Some(number(&r[3]))))).collect();
+    let done = samples((0..jobs.len()).filter(|i| finished.contains(i) && jobs[*i].op == Op::Copy).collect());
+    let to = done.into_iter().map(|i| (jobs[i].dst.clone(), jobs[i].size, None)).collect();
+    for (side, mark, files) in [(Side::Source, "s", from), (Side::Destination, "d", to)] {
+        let folders: Vec<_> = l.records.iter().filter(|r| r[0] == "V" && r.len() == 4 && r[1] == mark).map(|r| (PathBuf::from(&r[2]), number(&r[3]) as u32)).collect();
+        let Some(first) = folders.first().map(|f| f.0.clone()) else { continue };
+        let files: Vec<(PathBuf, u64, Option<i64>)> = files;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(swapped(&folders, &files)));
+        match rx.recv_timeout(ANSWER) {
+            Ok(None) => {}
+            Ok(Some(at)) => return Err(OtherDrive { side, at }.into()),
+            Err(_) => return Err(SourceAway { at: first }.into()),
+        }
+    }
+    Ok(())
+}
 
 /// An interrupted job was carried on, but some of its items had been removed from the source in the meantime. The rest was done.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1724,7 +1823,8 @@ fn items_gone(info: &Interrupted, p: &mut Plan, jobs: &[Job], finished: &HashSet
 /// skipped only when the journal says it finished (and its copy is checked in `finish` for every
 /// file, skipped or not). Anything else at a destination is a partial copy from the cut, and is
 /// replaced (through a temporary name, as always). Moves delete sources only after the check.
-/// A source that is away ends in [`SourceAway`] with the journal kept, items removed from it in [`ItemsGone`].
+/// A source that is away ends in [`SourceAway`] and another drive in its place in [`OtherDrive`], both with the journal kept, items
+/// removed from it in [`ItemsGone`].
 pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
     let Some(l) = load(journal) else {
         discard(journal);
@@ -1765,6 +1865,7 @@ pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
     if let Some(at) = lost(&l.info.dest) {
         return Err(SourceAway { at }.into());
     }
+    right_drives(&l, &jobs, &finished)?;
     p.ends = Some((l.info.sources.clone(), l.info.dest.clone()));
     let mut already = Vec::new();
     let mut index = Vec::new();
@@ -2426,6 +2527,100 @@ mod tests {
                 let _ = std::fs::remove_dir_all(&base);
             }
         }
+    }
+
+    /// Another card, or another disk to copy to, is at the same place with the same names: nothing is copied from it, nothing is
+    /// removed, and the job waits for the right one. Told by the files here, as both are on one volume.
+    #[test]
+    fn a_job_is_not_carried_on_with_another_drive() {
+        for kind in [Transfer::Copy, Transfer::Move] {
+            for side in [Side::Source, Side::Destination] {
+                let base = base("drive-other");
+                let (src, to, journal) = cut_job(&base, kind);
+                if side == Side::Destination {
+                    std::fs::copy(src.join("2.jpg"), to.join("2.jpg")).unwrap();
+                    let l = load(&journal).unwrap();
+                    crate::journal::rewrite(&journal, &l.records).unwrap().record(&["F", "1"]).unwrap();
+                }
+                let (drive, folder) = if side == Side::Source { (base.join("card"), &src) } else { (base.join("Photos"), &to) };
+                let drawer = base.join("drawer");
+                std::fs::rename(&drive, &drawer).unwrap();
+                std::fs::create_dir_all(folder).unwrap();
+                if side == Side::Source {
+                    for n in 1..=3 {
+                        std::fs::write(src.join(format!("{n}.jpg")), [n + 10; 5000]).unwrap();
+                    }
+                }
+                let files = |d: &Path| std::fs::read_dir(d).unwrap().count();
+                let before = (files(&src), files(&to));
+                for _ in 0..2 {
+                    let e = resume(&journal, Arc::new(tracker())).expect_err("another drive");
+                    assert_eq!(e.downcast_ref::<OtherDrive>(), Some(&OtherDrive { side, at: drive.clone() }), "{kind:?} {side:?}: {e:#}");
+                    assert_eq!((files(&src), files(&to)), before, "nothing is copied, nothing is removed");
+                }
+                assert!(interrupted().iter().any(|i| i.journal == journal), "asked about at the next start");
+                std::fs::rename(&drive, base.join("the other one")).unwrap();
+                std::fs::rename(&drawer, &drive).unwrap();
+                assert!(resume(&journal, Arc::new(tracker())).unwrap());
+                for n in 1..=3 {
+                    assert_eq!(std::fs::read(to.join(format!("{n}.jpg"))).unwrap(), [n; 4096], "{kind:?} {side:?}");
+                }
+                assert_eq!(src.exists(), kind == Transfer::Copy);
+                let _ = std::fs::remove_dir_all(&base);
+            }
+        }
+    }
+
+    /// One file the user changed since is no other card, and a journal of an older version, without the drives in it, goes on.
+    #[test]
+    fn a_changed_file_or_an_old_journal_does_not_stop_a_job() {
+        for old in [false, true] {
+            let base = base("drive-same");
+            let (src, to, journal) = cut_job(&base, Transfer::Copy);
+            for n in if old { 1..=3 } else { 3..=3 } {
+                std::fs::write(src.join(format!("{n}.jpg")), [n + 10; 5000]).unwrap();
+            }
+            if old {
+                let l = load(&journal).unwrap();
+                let records: Vec<_> = l.records.into_iter().filter(|r| r[0] != "V" && r[0] != "K").collect();
+                drop(crate::journal::rewrite(&journal, &records).unwrap());
+            }
+            assert!(resume(&journal, Arc::new(tracker())).unwrap());
+            assert_eq!(std::fs::read(to.join("3.jpg")).unwrap(), [13; 5000], "the file as it is now");
+            assert!(!journal.exists());
+            let _ = std::fs::remove_dir_all(&base);
+        }
+    }
+
+    /// The files say more than the volume's number, which decides where they say nothing.
+    #[test]
+    fn another_drive_is_told_by_its_files_and_then_by_its_number() {
+        let base = base("drive-number");
+        let number = volume_number(&base);
+        assert_ne!(number, 0);
+        let mut files = Vec::new();
+        for n in 0..3u64 {
+            let p = base.join(format!("{n}.jpg"));
+            std::fs::write(&p, vec![1; 100]).unwrap();
+            let (size, date) = size_and_date(&p).unwrap();
+            files.push((p, size, Some(date)));
+        }
+        let (same, other, unknown) = ([(base.clone(), number)], [(base.clone(), number ^ 1)], [(base.clone(), 0)]);
+        assert_eq!(swapped(&same, &files), None);
+        assert_eq!(swapped(&other, &files), None, "a virtual drive mounted again");
+        assert_eq!(swapped(&other, &[]), Some(base.clone()));
+        assert_eq!(swapped(&unknown, &[]), None);
+        // FAT keeps even seconds
+        files[0].2 = files[0].2.map(|d| d + 2);
+        files[1].2 = files[1].2.map(|d| d - 100);
+        assert_eq!(swapped(&same, &files), None, "one changed file");
+        assert_eq!(swapped(&other, &files[1..2]), Some(base.clone()), "one changed file, and another number");
+        assert_eq!(swapped(&other, &files[..2]), Some(base.clone()), "one of two: the number decides");
+        files[2].2 = files[2].2.map(|d| d - 100);
+        assert_eq!(swapped(&same, &files), Some(base.clone()), "a cloned number");
+        assert_eq!(samples((0..100).collect()), [0, 12, 25, 37, 50, 62, 75, 87]);
+        assert_eq!((samples(vec![5]), samples(Vec::<i32>::new())), (vec![5], vec![]));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// One file is moved and its source is gone when the copies are checked: not a "failed verification".
