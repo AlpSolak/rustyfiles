@@ -1266,6 +1266,11 @@ fn end(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &Arc<Track
             drop(w);
             load(&path).map(|l| l.info)
         });
+        // The job can still be carried on, and its originals go then. Noted as plain copies until now, they would be the only ones left,
+        // and Undo would delete them.
+        if job.is_some() {
+            tracker.copies.lock().unwrap().clear();
+        }
         Err(Disconnected { side, at, done, left, job }.into())
     };
     if !out.cancelled && !out.blocked {
@@ -2764,6 +2769,31 @@ mod tests {
         let e = end(Transfer::Move, std::slice::from_ref(&src), &dst, &t, out, jr).expect_err("the originals are still to be removed");
         let d = e.downcast_ref::<Disconnected>().unwrap_or_else(|| panic!("{e:#}"));
         assert_eq!((d.side, &d.at, d.done, d.left), (Side::Source, &base.join("card"), 1, 0));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The drive a move goes to is pulled out before the originals are removed. The job is carried on later and removes them, so Undo must
+    /// not take what was copied until then for plain copies.
+    #[test]
+    fn a_move_that_waits_for_its_drive_leaves_no_plain_copies() {
+        let base = base("drive-gone-copies");
+        let (src, dst) = (base.join("card").join("a.mov"), base.join("Photos"));
+        std::fs::create_dir_all(src.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(&src, b"film").unwrap();
+        set_journal_dir(std::env::temp_dir().join("rf-journals-test"));
+        let t = Arc::new(tracker());
+        let (out, jr) = execute(Transfer::Move, std::slice::from_ref(&src), &dst, &t, 1, false);
+        std::fs::rename(&dst, base.join("drawer")).unwrap();
+        let e = end(Transfer::Move, std::slice::from_ref(&src), &dst, &t, out, jr).expect_err("the drive is gone");
+        let d = e.downcast_ref::<Disconnected>().unwrap_or_else(|| panic!("{e:#}"));
+        assert_eq!((d.side, &d.at), (Side::Destination, &dst));
+        assert_eq!(*t.results.lock().unwrap(), [(src.clone(), dst.join("a.mov"))], "Undo knows about it");
+        assert!(t.copies.lock().unwrap().is_empty(), "but not as a copy");
+        std::fs::rename(base.join("drawer"), &dst).unwrap();
+        assert!(resume(&d.job.as_ref().expect("a job to carry on").journal, Arc::new(tracker())).unwrap());
+        assert!(!src.exists(), "this is why");
+        assert_eq!(std::fs::read(dst.join("a.mov")).unwrap(), b"film");
         let _ = std::fs::remove_dir_all(&base);
     }
 
