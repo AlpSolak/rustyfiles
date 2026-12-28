@@ -143,6 +143,8 @@ struct Plan {
     taken: HashSet<String>,
     /// Bytes of the files that are replaced.
     replaced: u64,
+    /// What was asked for (the sources and the destination), to find out after an error whether one of them went away.
+    ends: Option<(Vec<PathBuf>, PathBuf)>,
 }
 
 /// Whether two paths are the same file or folder (volume serial and file index).
@@ -844,6 +846,10 @@ pub struct Outcome {
     cancelled: bool,
     /// Windows' ransomware protection kept a new folder from being made (`protected`).
     blocked: bool,
+    /// The drive that went away while the jobs ran; they were stopped then.
+    gone: Option<(Side, PathBuf)>,
+    /// Jobs done (before a resume too), and jobs not done.
+    counts: (usize, usize),
 }
 
 /// Plans, asks about conflicts, journals the plan and runs a transfer with our engine (`rename`
@@ -869,6 +875,7 @@ fn execute(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &Track
     }
     p.jobs = order(std::mem::take(&mut p.jobs));
     let jr = journal_start(kind, rename, tracker.verify_mode(), sources, dest_dir, &p);
+    p.ends = Some((sources.to_vec(), dest_dir.to_path_buf()));
     let n = p.jobs.len();
     let out = run_jobs(p, tracker, threads, jr.as_ref().map(|j| (j, (0..n).collect::<Vec<_>>())), Vec::new());
     (out, jr)
@@ -998,12 +1005,14 @@ fn run_jobs_with_mkdir(
     let next = AtomicUsize::new(0);
     let failed = Mutex::new(Vec::new());
     let done = Mutex::new(Vec::new());
+    let ends = p.ends.take();
+    let gone = Mutex::new(None);
     std::thread::scope(|s| {
         for _ in 0..threads.clamp(1, jobs.len().max(1)) {
             s.spawn(|| {
                 loop {
                     run.wait_if_paused();
-                    if run.cancelled() {
+                    if run.cancelled() || gone.lock().unwrap().is_some() {
                         return;
                     }
                     let i = next.fetch_add(1, Ordering::Relaxed);
@@ -1019,6 +1028,14 @@ fn run_jobs_with_mkdir(
                             if !run.cancelled() {
                                 log::info!("fastcopy: {} → shell ({e})", j.src.display());
                                 failed.lock().unwrap().push(i);
+                                // asked after an error only, never for a file that went well; one thread asks, the others wait for it
+                                if let Some((sources, dest)) = &ends {
+                                    let mut gone = gone.lock().unwrap();
+                                    if gone.is_none() {
+                                        let source = sources.iter().find(|s| j.src.starts_with(s)).unwrap_or(&j.src);
+                                        *gone = went_away(std::slice::from_ref(source), dest);
+                                    }
+                                }
                             }
                         }
                     }
@@ -1031,8 +1048,14 @@ fn run_jobs_with_mkdir(
         jr.sync();
     }
     let cancelled = run.cancelled();
-    // folder attributes (hidden, read-only, …) once their contents are in
-    for (src, dst) in &p.new_dirs {
+    let gone = gone.into_inner().unwrap();
+    if gone.is_some() {
+        // (the ones not begun any more are not done either)
+        failed.lock().unwrap().extend(next.load(Ordering::Relaxed).min(jobs.len())..jobs.len());
+    }
+    // folder attributes (hidden, read-only, …) once their contents are in (with a drive gone every look at it could take long, and the
+    // resumed job does this)
+    for (src, dst) in p.new_dirs.iter().filter(|_| gone.is_none()) {
         if let Ok(m) = std::fs::metadata(exact(src)) {
             use std::os::windows::fs::MetadataExt;
             let w = long_path(dst);
@@ -1057,14 +1080,15 @@ fn run_jobs_with_mkdir(
             if job_pairs.contains(&(s.as_path(), d.as_path())) {
                 done_pairs.contains(&(s.as_path(), d.as_path()))
             } else {
-                !cancelled || done_indices.iter().any(|&i| jobs[i].dst.starts_with(d))
+                (!cancelled && gone.is_none()) || done_indices.iter().any(|&i| jobs[i].dst.starts_with(d))
             }
         })
         .collect();
     let before_resume = already.len();
+    let counts = (before_resume + done_indices.len(), jobs.len() - done_indices.len());
     let mut copied = already;
     copied.extend(done_indices.into_iter().filter(|&i| jobs[i].op == Op::Copy).map(|i| (jobs[i].src.clone(), jobs[i].dst.clone())));
-    Outcome { undo, failed, failed_dirs, whole: p.whole, copied, before_resume, src_dirs: p.src_dirs, cancelled, blocked }
+    Outcome { undo, failed, failed_dirs, whole: p.whole, copied, before_resume, src_dirs: p.src_dirs, cancelled, blocked, gone, counts }
 }
 
 /// Tells the shell once about each folder a transfer changed: the sources' folders, then the destination. Once per folder, not per
@@ -1150,23 +1174,115 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: A
         // one thread: renames into one folder from several threads at once wait on each other in NTFS (2,000 files from a folder
         // of 50,000 into its subfolder: 42.7 s on 4 threads, 0.59 s on 1, where a plain loop of renames takes 0.61 s)
         let (out, jr) = execute(Transfer::Move, &here, dest_dir, &tracker, 1, true);
-        let r = finish(Transfer::Move, &here, dest_dir, &tracker, out);
-        if let Some(j) = jr {
-            j.close();
+        if there.is_empty() {
+            ok &= end(Transfer::Move, &here, dest_dir, &tracker, out, jr)?;
+        } else {
+            // (never kept for later: its journal does not know the items below, and a job carried on would leave them out unsaid)
+            let r = finish(Transfer::Move, &here, dest_dir, &tracker, out);
+            if let Some(j) = jr {
+                j.close();
+            }
+            ok &= r?;
         }
-        ok &= r?;
     }
     if !there.is_empty() && !tracker.cancel.load(Ordering::Relaxed) {
         let threads = threads_for(&there, dest_dir);
         let (out, jr) = execute(kind, &there, dest_dir, &tracker, threads, false);
-        let r = finish(kind, &there, dest_dir, &tracker, out);
-        if let Some(j) = jr {
-            j.close();
-        }
-        ok &= r?;
+        ok &= end(kind, &there, dest_dir, &tracker, out, jr)?;
     }
     notify_folders(sources.iter().filter_map(|s| s.parent()), dest_dir);
     Ok(ok && !tracker.cancel.load(Ordering::Relaxed))
+}
+
+/// Which end of a transfer a drive belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    Source,
+    Destination,
+}
+
+/// The drive (or the folder) a copy or a move came from or went to was disconnected while it ran. What was copied stays, a move
+/// has removed no original whose copy was not checked, and the job is kept to be carried on ([`resume`]).
+#[derive(Debug, Clone)]
+pub struct Disconnected {
+    pub side: Side,
+    /// The outermost folder (or the drive) that is missing.
+    pub at: PathBuf,
+    /// Files copied, and files still to do.
+    pub done: usize,
+    pub left: usize,
+    /// The job to carry on; `None` when it has no journal.
+    pub job: Option<Interrupted>,
+}
+
+impl std::fmt::Display for Disconnected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} was disconnected; {} files done, {} left", self.at.display(), self.done, self.left)
+    }
+}
+
+impl std::error::Error for Disconnected {}
+
+/// How long a drive or a share may take to say that it is there. One that is dead can keep a call waiting for minutes.
+const ANSWER: Duration = Duration::from_secs(10);
+
+/// `dir` when it cannot be reached: the outermost folder above it, or the drive, that cannot either.
+fn lost(dir: &Path) -> Option<PathBuf> {
+    // (follows a link or a drive mounted in a folder. No right to read a folder still means that it is there)
+    let there = |p: &Path| std::fs::metadata(exact(p)).map_or_else(|e| e.kind() == std::io::ErrorKind::PermissionDenied, |_| true);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let d = dir.to_path_buf();
+    std::thread::spawn(move || {
+        let at = (!there(&d)).then(|| d.ancestors().take_while(|a| !a.as_os_str().is_empty() && !there(a)).last().unwrap_or(&d).to_path_buf());
+        let _ = tx.send(at);
+    });
+    rx.recv_timeout(ANSWER).unwrap_or_else(|_| dir.ancestors().filter(|a| !a.as_os_str().is_empty()).last().map(Path::to_path_buf))
+}
+
+/// Whether what `sources` lie in, or `dest`, is no longer there. A source missing from a folder that is there was removed or renamed
+/// by someone, which is no reason to stop the rest. Asked after an error only.
+fn went_away(sources: &[PathBuf], dest: &Path) -> Option<(Side, PathBuf)> {
+    let mut seen = HashSet::new();
+    let from = sources.iter().map(|s| s.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(s)).filter(|d| seen.insert(*d)).find_map(lost);
+    from.map(|at| (Side::Source, at)).or_else(|| lost(dest).map(|at| (Side::Destination, at)))
+}
+
+/// [`finish`], and the journal closed. But when a drive went away the job is over for now: nothing is handed to the shell, and the
+/// journal stays, for the job to be carried on when the drive is back.
+///
+/// WHY: with a camera card pulled out in the middle of a copy, every file left went to the shell's engine, which did not find the first
+/// one. Its "The system cannot find the path specified" was all the user was told, and the journal was removed.
+fn end(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &Arc<Tracker>, mut out: Outcome, jr: Option<Jr>) -> anyhow::Result<bool> {
+    let (done, left) = out.counts;
+    let away = |(side, at): (Side, PathBuf), jr: Option<Jr>| {
+        log::warn!("fastcopy: {} is gone, {done} files done, {left} left", at.display());
+        let job = jr.and_then(|Jr { w, path }| {
+            drop(w);
+            load(&path).map(|l| l.info)
+        });
+        Err(Disconnected { side, at, done, left, job }.into())
+    };
+    if !out.cancelled && !out.blocked {
+        // (a new folder that could not be made, or an item only the shell can take: no job of ours failed, so nobody asked yet)
+        let ask = out.gone.is_none() && !(out.failed_dirs.is_empty() && out.whole.is_empty());
+        if let Some(gone) = out.gone.take().or_else(|| ask.then(|| went_away(sources, dest_dir)).flatten()) {
+            tracker.results.lock().unwrap().append(&mut out.undo);
+            return away(gone, jr);
+        }
+    }
+    let r = finish(kind, sources, dest_dir, tracker, out);
+    // gone between the last file and the check of the copies: "failed verification" would blame the copy
+    if let Err(e) = &r
+        && !e.is::<crate::protected::Blocked>()
+        && !tracker.cancel.load(Ordering::Relaxed)
+        && let Some(gone) = went_away(sources, dest_dir)
+    {
+        return away(gone, jr);
+    }
+    if let Some(j) = jr {
+        j.close();
+    }
+    r
 }
 
 /// After our engine: the shell for the leftovers, verification, and for moves the removal of
@@ -1494,8 +1610,8 @@ pub fn discard(journal: &Path) {
     let _ = std::fs::remove_file(journal);
 }
 
-/// An interrupted job whose source is not there now (a camera card or a stick that is not plugged in, a share that is away). Nothing
-/// was changed and the job is kept, so that it can be carried on once the source is back.
+/// An interrupted job whose source or destination is not there now (a camera card or a stick that is not plugged in, a share that is
+/// away). Nothing was changed and the job is kept, so that it can be carried on once it is back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceAway {
     /// The outermost folder (or the drive) that is missing.
@@ -1646,6 +1762,10 @@ pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
     }
     // before anything is changed: a job whose source is away stays exactly as it is
     let gone = items_gone(&l.info, &mut p, &jobs, &finished)?;
+    if let Some(at) = lost(&l.info.dest) {
+        return Err(SourceAway { at }.into());
+    }
+    p.ends = Some((l.info.sources.clone(), l.info.dest.clone()));
     let mut already = Vec::new();
     let mut index = Vec::new();
     for (i, mut j) in jobs.into_iter().enumerate() {
@@ -1695,9 +1815,8 @@ pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
     let threads = if l.rename { 4 } else { threads_for(&l.info.sources, &l.info.dest) };
     let out = run_jobs(p, &tracker, threads, Some((&jr, index)), already);
     let kind = if l.rename { Transfer::Move } else { l.info.kind };
-    let r = finish(kind, &l.info.sources, &l.info.dest, &tracker, out);
-    // done, failed or cancelled by the user: either way nothing is left to resume
-    jr.close();
+    // done, failed or cancelled by the user: either way nothing is left to resume. Only a drive that went away again keeps the job
+    let r = end(kind, &l.info.sources, &l.info.dest, &tracker, out, Some(jr));
     notify_folders(l.info.sources.iter().filter_map(|s| s.parent()), &l.info.dest);
     for i in &gone.items {
         log::warn!("fastcopy: {} is no longer there, left out", i.display());
@@ -2265,6 +2384,78 @@ mod tests {
             assert!(!journal.exists());
             let _ = std::fs::remove_dir_all(&base);
         }
+    }
+
+    /// A drive pulled out while a job runs: for the source and for the destination, for a copy and a move, the job says which one it
+    /// was and how far it got, and stays. With the drive back it is carried on, and the file the cut left half done is copied again.
+    #[test]
+    fn a_drive_that_goes_away_keeps_the_job() {
+        for kind in [Transfer::Copy, Transfer::Move] {
+            for side in [Side::Source, Side::Destination] {
+                let base = base("drive-gone");
+                let (src, to, journal) = cut_job(&base, kind);
+                let (drive, drawer) = (if side == Side::Source { base.join("card") } else { base.join("Photos") }, base.join("drawer"));
+                let l = load(&journal).unwrap();
+                let mut p = plan(&l.info.sources, &l.info.dest, false, &Names::new());
+                p.ends = Some((l.info.sources.clone(), l.info.dest.clone()));
+                p.jobs = (2..=3).map(|n| Job { op: Op::Copy, replace: false, size: 4096, src: src.join(format!("{n}.jpg")), dst: to.join(format!("{n}.jpg")), resume: false }).collect();
+                (p.dirs, p.conflicts) = (Vec::new(), Vec::new());
+                let jr = Jr { w: Mutex::new((crate::journal::rewrite(&journal, &l.records).unwrap(), Instant::now())), path: journal.clone() };
+                std::fs::rename(&drive, &drawer).unwrap();
+                let t = Arc::new(tracker());
+                let out = run_jobs(p, &t, 1, Some((&jr, vec![1, 2])), vec![(src.join("1.jpg"), to.join("1.jpg"))]);
+                let e = end(kind, &l.info.sources, &l.info.dest, &t, out, Some(jr)).expect_err("the drive is gone");
+                let d = e.downcast_ref::<Disconnected>().unwrap_or_else(|| panic!("{kind:?} {side:?}: {e:#}"));
+                assert_eq!((d.side, &d.at, d.done, d.left), (side, &drive, 1, 2), "{kind:?}");
+                let job = d.job.clone().expect("a job to carry on");
+                assert!(journal.exists() && interrupted().iter().any(|i| i.journal == journal), "asked about at the next start");
+                // still away: the same job, nothing touched
+                let e = resume(&job.journal, Arc::new(tracker())).expect_err("still away");
+                assert_eq!(e.downcast_ref::<SourceAway>(), Some(&SourceAway { at: drive.clone() }), "{kind:?} {side:?}: {e:#}");
+                std::fs::rename(&drawer, &drive).unwrap();
+                assert_eq!(std::fs::read(to.join("2.jpg")).unwrap()[2048..], [0; 2048], "the half copy has its full size");
+                for n in 1..=3 {
+                    assert!(src.join(format!("{n}.jpg")).exists(), "no original is removed");
+                }
+                assert!(resume(&job.journal, Arc::new(tracker())).unwrap());
+                for n in 1..=3 {
+                    assert_eq!(std::fs::read(to.join(format!("{n}.jpg"))).unwrap(), [n; 4096], "{kind:?} {side:?}");
+                }
+                assert_eq!(src.exists(), kind == Transfer::Copy);
+                assert!(!journal.exists());
+                let _ = std::fs::remove_dir_all(&base);
+            }
+        }
+    }
+
+    /// One file is moved and its source is gone when the copies are checked: not a "failed verification".
+    #[test]
+    fn a_source_gone_before_the_check_is_not_a_failed_verification() {
+        let base = base("drive-gone-check");
+        let (src, dst) = (base.join("card").join("a.mov"), base.join("Photos"));
+        std::fs::create_dir_all(src.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(&src, b"film").unwrap();
+        let t = Arc::new(tracker());
+        let (out, jr) = execute(Transfer::Move, std::slice::from_ref(&src), &dst, &t, 1, false);
+        std::fs::rename(base.join("card"), base.join("drawer")).unwrap();
+        let e = end(Transfer::Move, std::slice::from_ref(&src), &dst, &t, out, jr).expect_err("the originals are still to be removed");
+        let d = e.downcast_ref::<Disconnected>().unwrap_or_else(|| panic!("{e:#}"));
+        assert_eq!((d.side, &d.at, d.done, d.left), (Side::Source, &base.join("card"), 1, 0));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A file that is gone from a folder that is there was removed by someone: the rest goes on.
+    #[test]
+    fn a_missing_file_is_not_a_missing_drive() {
+        let base = base("drive-there");
+        let (src, dst) = (base.join("card").join("DCIM"), base.join("Photos"));
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::create_dir_all(base.join("card")).unwrap();
+        assert_eq!(went_away(std::slice::from_ref(&src), &dst), None);
+        assert_eq!(went_away(&[src.join("x")], &dst), Some((Side::Source, src.clone())));
+        assert_eq!(went_away(std::slice::from_ref(&src), &base.join("no/where")), Some((Side::Destination, base.join("no"))));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// Files removed from the source since the cut are named, the rest is copied, and the job is over: it would ask at every start
@@ -3050,6 +3241,8 @@ mod tests {
             src_dirs: Vec::new(),
             cancelled: false,
             blocked: false,
+            gone: None,
+            counts: (0, 0),
         };
         (src, dst, out)
     }
@@ -3394,6 +3587,8 @@ mod tests {
             src_dirs: Vec::new(),
             cancelled: false,
             blocked: false,
+            gone: None,
+            counts: (0, 0),
         };
         let t = Arc::new(tracker());
         assert!(finish(Transfer::Copy, &[src.join("a.txt"), src.join("b.txt")], &dst, &t, out).unwrap());
