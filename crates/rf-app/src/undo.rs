@@ -369,7 +369,7 @@ impl ReplayJob {
         let these: std::collections::HashSet<&PathBuf> = others.iter().collect();
         items.retain(|p| !these.contains(p));
         self.pairs.retain(|(_, made)| !these.contains(made));
-        Some(t!("Something else is there now under the same name. It was left alone: {items}").replace("{items}", &crate::status_center::named(&others)))
+        Some(t!("Aynı adla artık başka bir öğe var. Ona dokunulmadı: {items}").replace("{items}", &crate::status_center::named(&others)))
     }
 
     /// It copied or moved: `went` and `copied` as this job ran them.
