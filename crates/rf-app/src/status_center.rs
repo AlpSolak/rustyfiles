@@ -1893,10 +1893,14 @@ pub fn resume_job(cx: &mut App, job: rf_win::fastcopy::Interrupted) {
     row.set(start_with_id(cx, title, move |t| {
         noted.note(job.kind, &job.sources, &job.dest);
         t.limit.store(limit, Ordering::Relaxed);
-        rf_win::fastcopy::resume(&job.journal, t).inspect_err(|e| {
+        let r = rf_win::fastcopy::resume(&job.journal, t).inspect_err(|e| {
             use rf_win::fastcopy::{Disconnected, OtherDrive, SourceAway};
             away.store(e.is::<SourceAway>() || e.is::<Disconnected>() || e.is::<OtherDrive>(), Ordering::Relaxed)
-        })
+        });
+        if job.kind == Transfer::Move {
+            crate::undo::carried_on(&job.dest);
+        }
+        r
     }, Some(on_done)));
 }
 

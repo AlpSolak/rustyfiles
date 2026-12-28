@@ -2709,6 +2709,39 @@ mod tests {
         }
     }
 
+    /// A move whose card or whose destination was pulled out in the middle, and which was carried on: every file and the folder keep
+    /// their created dates, also what was copied before the drive went.
+    #[test]
+    fn a_move_carried_on_after_its_drive_was_away_keeps_the_created_dates() {
+        for side in [Side::Source, Side::Destination] {
+            let base = base("drive-gone-created");
+            let (src, to, journal) = cut_job(&base, Transfer::Move);
+            let names = ["1.jpg", "2.jpg", "3.jpg", ""];
+            let day = |i: usize| SystemTime::UNIX_EPOCH + Duration::from_secs(1_400_000_000 + i as u64 * 86_400);
+            for (i, n) in names.iter().enumerate() {
+                set_created(&src.join(n), day(i));
+            }
+            let (drive, drawer) = (if side == Side::Source { base.join("card") } else { base.join("Photos") }, base.join("drawer"));
+            let l = load(&journal).unwrap();
+            let mut p = plan(&l.info.sources, &l.info.dest, false, &Names::new());
+            p.ends = Some((l.info.sources.clone(), l.info.dest.clone()));
+            p.jobs = (2..=3).map(|n| Job { op: Op::Copy, replace: false, size: 4096, src: src.join(format!("{n}.jpg")), dst: to.join(format!("{n}.jpg")), resume: false }).collect();
+            (p.dirs, p.conflicts) = (Vec::new(), Vec::new());
+            let jr = Jr { w: Mutex::new((crate::journal::rewrite(&journal, &l.records).unwrap(), Instant::now())), path: journal.clone() };
+            std::fs::rename(&drive, &drawer).unwrap();
+            let t = Arc::new(tracker());
+            let out = run_jobs(p, &t, 1, Some((&jr, vec![1, 2])), vec![(src.join("1.jpg"), to.join("1.jpg"))]);
+            let e = end(Transfer::Move, &l.info.sources, &l.info.dest, &t, out, Some(jr)).expect_err("the drive is gone");
+            assert!(e.is::<Disconnected>(), "{side:?}: {e:#}");
+            std::fs::rename(&drawer, &drive).unwrap();
+            assert!(resume(&journal, Arc::new(tracker())).unwrap());
+            assert!(!src.exists());
+            let wrong: Vec<&str> = names.iter().enumerate().filter(|(i, n)| created(&to.join(n)) != day(*i)).map(|x| *x.1).collect();
+            assert_eq!(wrong, [""; 0], "{side:?}: these lost their created date");
+            let _ = std::fs::remove_dir_all(&base);
+        }
+    }
+
     /// Another card, or another disk to copy to, is at the same place with the same names: nothing is copied from it, nothing is
     /// removed, and the job waits for the right one. Told by the files here, as both are on one volume.
     #[test]
