@@ -2594,9 +2594,10 @@ pub fn convert_pictures(cx: &mut App, sources: Vec<std::path::PathBuf>, format: 
 /// Status Center entry; the files that could not be converted are said at the end, as for pictures.
 pub fn convert_archives(cx: &mut App, sources: Vec<std::path::PathBuf>, format: rf_archive::Format) {
     let title = format!("{} {} → {}", t!("Dönüştürülüyor:"), named(&sources), format.extension());
-    start(cx, title, move |t| {
+    start(cx, title.clone(), move |t| {
         let cancel = t.cancel.clone();
         let mut failed: Vec<(String, String)> = Vec::new();
+        let mut links = 0;
         let n = sources.len() as u64;
         for (i, source) in sources.iter().enumerate() {
             if cancel.load(Ordering::Relaxed) {
@@ -2610,13 +2611,17 @@ pub fn convert_archives(cx: &mut App, sources: Vec<std::path::PathBuf>, format: 
                 (t.on_progress)(1000, done, Some(p.current));
             };
             match rf_archive::convert(source, format, 5, &mut prog, &|| cancel.load(Ordering::Relaxed)) {
-                Ok(_) => {}
+                Ok(made) => links += made.links_left_out,
                 Err(e) if e.downcast_ref::<rf_archive::Cancelled>().is_some() => return Ok(false),
                 Err(e) => {
                     log::warn!("convert to {}: {}: {e:#}", format.extension(), source.display());
                     failed.push((rf_core::history::display_name(source), format!("{e:#}")));
                 }
             }
+        }
+        // (the old archive is still needed then: said on the card, as what a document loses)
+        if links > 0 && let Some(retitle) = &t.retitle {
+            retitle(format!("{title} ({})", t!("yeni arşive alınamayan bağlantı: {n}").replace("{n}", &links.to_string())));
         }
         match failed.first() {
             Some((name, why)) => anyhow::bail!(
@@ -4180,6 +4185,7 @@ impl Render for ScView {
         let vh = window.viewport_size().height;
         self.surface.panel(v_flex(), p.border)
             .size_full()
+            .children(rf_ui::wheel_pan::in_window(window, cx))
             .bg(p.popup_fill(self.surface, self.glass.as_ref()))
             .track_focus(&self.focus)
             // (a window of its own, opened without the main window's root: the font chosen in Settings is set here, issue 913)
