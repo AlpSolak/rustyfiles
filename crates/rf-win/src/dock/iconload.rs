@@ -539,6 +539,15 @@ fn program_frame(p: &Path, index: i32, need: u32) -> Option<Bgra> {
     })
 }
 
+/// The icon of a program that runs from a `.tmp` file; `None` for any other file and for a `.tmp` that is no program (the shell is
+/// asked then).
+pub(super) fn tmp_program_icon(p: &Path, need: u32) -> Option<Bgra> {
+    if ext_of(p) != "tmp" {
+        return None;
+    }
+    program_frame(p, 0, need)
+}
+
 /// A frame as stored in an `RT_ICON` resource: a PNG (the 256 px frames of recent programs) or a DIB with its mask.
 fn decode_frame(bytes: &[u8], side: u32) -> Option<Bgra> {
     if bytes.starts_with(b"\x89PNG") {
@@ -625,8 +634,8 @@ pub struct PackageAssets {
     pub files: Vec<(PathBuf, AssetVariant)>,
 }
 
-/// The logo files of the application `aumid` names (`Family!AppId`): found through the installed package's manifest. `None` when the
-/// package, its manifest or its folder cannot be read.
+/// The logo files of the application `aumid` names (`Family!AppId`) for the theme Windows' taskbar has now ([`iconpick::logo_files`]):
+/// found through the installed package's manifest. `None` when the package, its manifest or its folder cannot be read.
 pub fn package_assets(aumid: &str) -> Option<PackageAssets> {
     let (family, app_id) = aumid.split_once('!')?;
     let dir = package_dir(family)?;
@@ -634,13 +643,9 @@ pub fn package_assets(aumid: &str) -> Option<PackageAssets> {
     let logo = iconpick::manifest_logo(&xml, app_id)?;
     let (folder, stem, ext) = iconpick::split_logo_path(&logo.relative)?;
     let assets = if folder.is_empty() { dir.clone() } else { dir.join(folder.replace('/', "\\")) };
-    let mut files = Vec::new();
-    for entry in std::fs::read_dir(&assets).ok()?.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if let Some(v) = iconpick::parse_asset(&name, &stem, &ext, logo.base_px) {
-            files.push((entry.path(), v));
-        }
-    }
+    let names = std::fs::read_dir(&assets).ok()?.flatten().map(|e| e.file_name().to_string_lossy().into_owned());
+    let files = iconpick::logo_files(names, &stem, &ext, logo.base_px, !crate::accent::system_is_dark());
+    let files: Vec<_> = files.into_iter().map(|(name, v)| (assets.join(name), v)).collect();
     (!files.is_empty()).then_some(PackageAssets { dir, assets, files })
 }
 
@@ -918,6 +923,29 @@ mod tests {
         let got = load_levels(&[src], &[44]).unwrap();
         assert_eq!(got.used, Used::Shell);
         assert_eq!((got.levels[0].width, got.levels[0].height), (44, 44));
+    }
+
+    #[test]
+    fn a_program_that_runs_from_a_tmp_file_shows_its_own_icon() {
+        // (issue 5207: the shell gives every `.tmp` the same blank document, a program or not)
+        let dir = std::env::temp_dir().join(format!("rustyfiles-tmp-program-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (setup, plain) = (dir.join("setup.tmp"), dir.join("plain.tmp"));
+        std::fs::copy(r"C:\Windows\explorer.exe", &setup).unwrap();
+        std::fs::write(&plain, b"not a program").unwrap();
+        let program = IconSource::File(r"C:\Windows\explorer.exe".into());
+        let (setup, plain) = (IconSource::File(setup), IconSource::File(plain));
+        // the Dock at rest and grown, on both sides of SHELL_OK_PX
+        let dock = [44, 69].map(|px| [&program, &setup, &plain].map(|s| load_one(std::slice::from_ref(s), px)));
+        // the cards of Alt+Tab
+        let card = [&program, &setup, &plain].map(|s| super::super::icons::icon_bgra_chain(std::slice::from_ref(s), 32));
+        let _ = std::fs::remove_dir_all(&dir);
+        for [program, setup, plain] in dock.into_iter().chain([card]) {
+            let (program, setup) = (program.unwrap(), setup.unwrap());
+            let plain = plain.expect("a file that is no program keeps the shell's answer");
+            assert!(same_picture(&setup, &program), "the program's icon at {} px", setup.width);
+            assert!(!same_picture(&setup, &plain), "not the blank document at {} px", setup.width);
+        }
     }
 
     #[test]
