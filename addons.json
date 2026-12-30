@@ -43,7 +43,7 @@
       "license": "MIT",
       "by": "rustyfiles",
       "source": "https://github.com/gelenmedya/hyperdrive",
-      "icon": "https://rclone.org/img/rclone-120x120.png",
+      "icon": "https://raw.githubusercontent.com/rclone/rclone/v1.76.1/graphics/logo/logo_symbol/logo_symbol_color_256px.png",
       "summary": "Browse cloud folders and transfer files with Google Drive, OneDrive, Dropbox and other providers, through rclone.",
       "description": "hyperdrive is rustyfiles' cloud add-on; it runs rclone (MIT, by Nick Craig-Wood and the rclone contributors), downloaded from rclone.org. Open cloud folders in tabs and follow transfers in the Status Center. Removing hyperdrive keeps your accounts in the separate rclone configuration.",
       "usage": "After installation, turn on Show hyperdrive accounts here. Add an account, then select it in the sidebar.",
@@ -97,21 +97,21 @@
     {
       "id": "hypersnip",
       "name": "hypersnip",
-      "version": "0.2.4",
+      "version": "0.2.5",
       "license": "MIT",
       "by": "rustyfiles",
       "experimental": true,
       "source": "https://github.com/gelenmedya/hypersnip",
       "files": {
         "x64": {
-          "url": "https://github.com/gelenmedya/hypersnip/releases/download/v0.2.4/hypersnip-0.2.4-x64.zip",
-          "sha256": "1e5e5e34cc08fcf9569b30af26eea1657cd989678c9ef2b99f047e983ec8b986",
-          "size": 13881769
+          "url": "https://github.com/gelenmedya/hypersnip/releases/download/v0.2.5/hypersnip-0.2.5-x64.zip",
+          "sha256": "7d951e464ac1ccba5a52fbcb4b508f0f0e7cd1ff2133eb12dc5d392b155104a8",
+          "size": 13888036
         },
         "arm64": {
-          "url": "https://github.com/gelenmedya/hypersnip/releases/download/v0.2.4/hypersnip-0.2.4-arm64.zip",
-          "sha256": "59e23d718043ca4717b3b67d79dd37b50ab33f619b0385c8fffe8f4c0f9074e9",
-          "size": 13360143
+          "url": "https://github.com/gelenmedya/hypersnip/releases/download/v0.2.5/hypersnip-0.2.5-arm64.zip",
+          "sha256": "e10f8a593a997cb1792c51a6ae4712b0101c89018d36a5e98bc729bfd48c00d9",
+          "size": 13356817
         }
       },
       "icon": "https://raw.githubusercontent.com/gelenmedya/hypersnip/main/assets/hypersnip-256.png",
