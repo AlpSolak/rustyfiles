@@ -3856,6 +3856,7 @@ mod tests {
         assert_eq!(e.mode, CaptureMode::Affinity);
         assert!(e.mons.is_empty(), "existing monitors must be cleared before reopening under Affinity");
         assert!(e.session_retry.is_none());
+    }
     #[test]
     fn pre_measure_skips_hidden_windows_when_the_previous_turn_just_measured() {
         assert!(!super::needs_pre_measure(false, false, false));
