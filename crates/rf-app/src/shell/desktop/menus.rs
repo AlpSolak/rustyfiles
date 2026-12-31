@@ -516,6 +516,12 @@ impl DesktopView {
 
     /// Fills "Show more options" (and, for the background, the shell's templates under "New") when the shell has answered.
     fn load_shell(&mut self, menu: WeakEntity<MenuView>, target: ShellTarget, background: bool, own: Vec<BgCmd>, cx: &mut Context<Self>) {
+        let file_type = match &target {
+            ShellTarget::One(p) if !background => crate::ctx_menu::file_type_of(std::slice::from_ref(p)),
+            ShellTarget::Items(list) if !background => crate::ctx_menu::file_type_of(list),
+            _ => String::new(),
+        };
+        let _ = menu.update(cx, |m, _| m.expect_rows(if background { "desktop background" } else { "desktop items" }, file_type));
         let names = crate::ctx_menu::names_of_target(&target);
         let (tx, rx) = oneshot::channel();
         rf_win::sta::run_menu(move |owner| {

@@ -1380,6 +1380,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Yeni sekmeleri çift bölmeyle aç", "Open new tabs in dual pane"),
     ("Yan yana", "Side by side"),
     ("Alt alta", "Stacked"),
+    ("Menü", "Menu"),
     ("Menüdeki komutlar", "Commands in the menu"),
     ("Menüde hangi komutların görüneceği", "Which commands appear in the menu"),
     ("Sıkıştır / Çıkar", "Compress / Extract"),
@@ -2984,6 +2985,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Klasör ağacı", "Folder tree"),
     ("Kenar çubuğunun altına, sürücüleri ve kullanıcı klasörünü açılıp kapanan bir ağaç olarak gösteren Klasörler bölümü ekler", "Adds a Folders section under the sidebar that shows the drives and the user's folder as a tree that opens and closes"),
     ("Açık klasörü izle", "Follow the open folder"),
+    ("Diğer dalları kapat", "Close the other branches"),
+    ("Açık klasörü izle seçeneği açıkken başka bir klasöre ya da sekmeye geçtiğinizde ağaçta o klasöre gitmeyen dallar kapanır", "With Follow the open folder on, going to another folder or tab closes the branches of the tree that don't lead to it."),
     ("Sabitlenen klasörleri ağaçta göster", "Reveal pinned folders in the tree"),
     ("Açık klasörü izle seçeneği açıkken sabitlenmiş bir klasöre gittiğinizde ağaçta o klasör seçilir ve görünür yere kaydırılır", "With Follow the open folder on, opening a pinned folder selects it in the tree and scrolls it into view."),
     ("Sabitlenen klasörler yerinde açılsın", "Expand pinned folders in place"),
@@ -4651,6 +4654,13 @@ pub const EN: &[(&str, &str)] = &[
     ("Büyütülmüş pencere boşluğu", "Maximized window gap"),
     ("Büyütülmüş pencerelerin Dock olmayan kenarlardan uzaklığını ayarlar. Ekran ölçeğine göre uyarlanır.", "Sets the space between maximized windows and edges without the Dock. Scales with the display."),
     ("Kenar boşluğu kapalı: bu ayar yalnızca “Büyütülmüş pencerelerde kenar boşluğu” açıkken işe yarar.", "Edge gaps are off: this setting only applies while \"Screen edge gaps for maximized windows\" is on."),
+
+    // Linux executable permission (issue 4512)
+    ("Çalıştırılabilir", "Executable"),
+    ("Çalıştırılabilir yap", "Make executable"),
+    ("Çalıştırma iznini kaldır", "Remove executable"),
+    ("Çalıştırma izni değiştirilemedi", "Could not change executable permission"),
+    ("Açınca dosyayı sahibi ve onu okuyabilen herkes çalıştırabilir. Kapatınca çalıştırma izinleri kaldırılır.", "Turning it on lets the owner, and everyone who can read the file, run it. Turning it off removes the execute bits."),
 ];
 
 
