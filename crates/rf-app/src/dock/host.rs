@@ -588,10 +588,6 @@ impl Host {
         self.prefs.effective_plain() || self.remote_plain
     }
 
-    fn now_ms(&self) -> u64 {
-        self.started.elapsed().as_millis() as u64
-    }
-
     fn dock(&self, mon: MonId) -> Option<&Dock> {
         self.docks.iter().find(|d| d.id == mon)
     }
