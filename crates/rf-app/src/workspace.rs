@@ -4525,10 +4525,17 @@ impl Workspace {
             (v.filter.query.clone(), v.query_by_filter)
         };
         // (panes with a strip each show their own: it goes by what they are filtered by. The shared strip comes back too for a choice
-        // made in a pane's own one, before the setting went off: files would be missing with nothing to say why)
+        // or filter text left in either pane before the setting went off: files would be missing with nothing to say why)
         let own_strips = self.panes_have_toolbar(cx);
         let tab = &self.tabs[self.active];
-        if !own_strips && std::iter::once(&tab.left).chain(&tab.right).any(|v| v.read(cx).has_choices()) {
+        let pane_filters: Vec<_> = std::iter::once(&tab.left)
+            .chain(&tab.right)
+            .map(|v| {
+                let v = v.read(cx);
+                (false, v.query_by_filter && !v.filter.query.is_empty(), v.has_choices())
+            })
+            .collect();
+        if !own_strips && any_pane_has_filter(&pane_filters) {
             self.filter_bar = true;
         }
         if by_filter && !q.is_empty() {
@@ -6886,12 +6893,15 @@ impl Workspace {
             self.filter_input.update(cx, |s, cx| s.focus(window, cx));
         } else {
             self.filter_input.update(cx, |s, cx| s.set_value("", window, cx));
-            // (the search box's text is not the strip's to clear)
-            self.bars_pane(cx).update(cx, |v, cx| {
-                if v.query_by_filter {
-                    v.set_query(String::new(), cx)
-                }
-            });
+            // (the search box's text is not the strip's to clear; clear every tab and pane, matching `clear_choices`)
+            let views: Vec<_> = self.tabs.iter().flat_map(|t| [Some(t.left.clone()), t.right.clone()]).flatten().collect();
+            for view in views {
+                view.update(cx, |v, cx| {
+                    if should_clear_filter_text(v.query_by_filter) {
+                        v.set_query(String::new(), cx);
+                    }
+                });
+            }
             self.clear_choices(cx);
             self.focus_active(window, cx);
         }
@@ -16482,13 +16492,20 @@ impl Render for Workspace {
         // (Settings → `dual_pane_own_toolbar`: each pane draws its own further down)
         let own_toolbar = self.panes_have_toolbar(cx);
         if std::mem::replace(&mut self.bars_in_panes, own_toolbar) && !own_toolbar {
-            // (one pane is left, or the setting went off: a strip that was open over the pane goes on as the shared one)
-            let was_open = self.bars_pane(cx).update(cx, |v, _| {
-                let shown = v.filter_row_shown();
-                v.filter_row = false;
-                shown
-            });
-            self.filter_bar |= was_open;
+            // (one pane is left, or the setting went off: keep the shared strip open if either pane of the active tab had one,
+            // and clear per-pane flags on every tab so none stay hidden behind the shared bar)
+            let active_filters: Vec<_> = std::iter::once(&self.tabs[self.active].left)
+                .chain(&self.tabs[self.active].right)
+                .map(|v| {
+                    let v = v.read(cx);
+                    (v.filter_row, v.query_by_filter && !v.filter.query.is_empty(), v.has_choices())
+                })
+                .collect();
+            self.filter_bar |= any_pane_has_filter(&active_filters);
+            let views: Vec<_> = self.tabs.iter().flat_map(|t| [Some(t.left.clone()), t.right.clone()]).flatten().collect();
+            for view in views {
+                view.update(cx, |v, _| v.filter_row = false);
+            }
         }
         let bar_drawn = show_commandbar && show_toolbar && !own_toolbar;
         let commandbar = bar_drawn.then(|| {
@@ -19729,6 +19746,16 @@ fn filter_button_enabled(filter_open: bool, loc: &Location) -> bool {
     filter_open || can_sort_or_filter(loc)
 }
 
+/// Whether any pane in the list has an open filter strip or active filter (`filter_row`, typed filter query, choices).
+fn any_pane_has_filter(panes: &[(bool, bool, bool)]) -> bool {
+    panes.iter().any(|&(row_open, has_text, has_choices)| row_open || has_text || has_choices)
+}
+
+/// Whether closing the shared filter strip clears a pane's query (leaves search-box queries alone).
+fn should_clear_filter_text(query_by_filter: bool) -> bool {
+    query_by_filter
+}
+
 /// Whether the search key (Ctrl+F) goes to the search box of the page rather than to the toolbar's, which looks for files: Settings
 /// has a box of its own (issue 6634).
 fn search_key_is_for_settings(loc: &Location) -> bool {
@@ -19806,6 +19833,22 @@ mod picker_single_pane_tests {
             assert!(!search_key_is_for_settings(&loc), "{loc:?}");
             assert_eq!(search_button_tip(&loc).1, "Ctrl+F", "{loc:?}");
         }
+    }
+
+    #[test]
+    fn closing_shared_filter_clears_typed_filters_and_keeps_search_queries() {
+        use super::should_clear_filter_text;
+        assert!(should_clear_filter_text(true), "a pane's typed filter is cleared when the shared strip closes");
+        assert!(!should_clear_filter_text(false), "a search-box query is kept when the shared strip closes");
+    }
+
+    #[test]
+    fn turning_off_pane_toolbars_keeps_inactive_panes_filter_visible() {
+        use super::any_pane_has_filter;
+        assert!(!any_pane_has_filter(&[(false, false, false), (false, false, false)]));
+        assert!(any_pane_has_filter(&[(true, false, false), (false, false, false)]), "open empty strip on the inactive pane");
+        assert!(any_pane_has_filter(&[(false, true, false), (false, false, false)]), "typed filter text on the inactive pane");
+        assert!(any_pane_has_filter(&[(false, false, true), (false, false, false)]), "filter choices on the inactive pane");
     }
 
     #[test]
