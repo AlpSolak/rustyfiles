@@ -561,7 +561,6 @@ pub struct Host {
     /// The Dock's switch (`dock_enabled`) as this host last read it: a host that has seen it on stops when it reads it off
     /// ([`switch_stops`]).
     switch_on: bool,
-    started: Instant,
     /// The size the Dock page's slider gives while it is dragged (see `rf_win::dock::size_live`): the dock follows the slider's messages
     /// and keeps the settings file from overruling it until the drag is over.
     live: SizeLive,
@@ -587,10 +586,6 @@ impl Global for Host {}
 impl Host {
     fn effective_plain(&self) -> bool {
         self.prefs.effective_plain() || self.remote_plain
-    }
-
-    fn now_ms(&self) -> u64 {
-        self.started.elapsed().as_millis() as u64
     }
 
     fn dock(&self, mon: MonId) -> Option<&Dock> {
@@ -1722,7 +1717,7 @@ fn apply_visibility(mon: MonId, cx: &mut App) {
         log::info!("dock: {} on {}: full screen {for_fullscreen}, auto-hidden {} {seen}", if visible { "shown" } else { "hidden" }, dock.name.as_deref().unwrap_or("the main monitor"), dock.tucked);
     }
     // (a slide left to run hides and puts back the islands itself)
-    let hwnds: Vec<isize> = if leaving { Vec::new() } else { dock.placed.iter().map(|p| p.hwnd).collect() };
+    let islands: Vec<(isize, Rc<RefCell<IslandGlass>>)> = if leaving { Vec::new() } else { dock.placed.iter().map(|p| (p.hwnd, p.glass.clone())).collect() };
     let home: Vec<(isize, Rect)> = if stopped == Some(true) { island_windows(dock) } else { Vec::new() };
     let panel_here = host.active_dock().id == mon;
     // Full-screen parking (issue 3200, Windows 10): hiding an island with ShowWindow and showing it again after the full-screen
@@ -1759,8 +1754,9 @@ fn apply_visibility(mon: MonId, cx: &mut App) {
         // (hidden before they are put back: a slide away stopped by a full-screen program moved the islands back while they were
         // still shown, and the dock flashed up at its place for a frame before it went (issue 2718))
         if !visible && park_move.is_empty() && !already_parked {
-            for h in &hwnds {
+            for (h, g) in &islands {
                 island::set_visible(*h, false);
+                g.borrow_mut().end_opening_cloak();
             }
         }
         // (parked straight from where the stopped slide left them: put back first, they flashed up while still shown)
@@ -1778,8 +1774,14 @@ fn apply_visibility(mon: MonId, cx: &mut App) {
                 island::set_visible(h, false);
             }
         }
+        if !visible {
+            // Also clear any opening cloak after parking off-screen or hiding a formerly parked island (#3394).
+            for (_, g) in &islands {
+                g.borrow_mut().end_opening_cloak();
+            }
+        }
         if visible && !restored {
-            for h in hwnds {
+            for (h, _) in islands {
                 island::set_visible(h, true);
             }
         }
@@ -2369,12 +2371,13 @@ const WAKE_RETRY_DELAY: Duration = Duration::from_secs(3);
 
 /// Recovers dock island glass and the merged backdrop bar after a display wakes from power-off, system resume, or topology change.
 fn recover_glass_after_wake(cx: &mut App) {
-    let Some((now, wake_gen)) = host_mut(cx).map(|h| {
+    let Some(wake_gen) = host_mut(cx).map(|h| {
         h.wake_gen = h.wake_gen.wrapping_add(1);
-        (h.now_ms(), h.wake_gen)
+        h.wake_gen
     }) else {
         return;
     };
+    let now = backdrop::now_ms();
     let mut recovered = false;
     if let Some(host) = cx.try_global::<Host>() {
         for p in host.docks.iter().flat_map(|d| &d.placed) {
@@ -2383,6 +2386,7 @@ fn recover_glass_after_wake(cx: &mut App) {
     }
     if recovered {
         crate::shell::cover::refresh_dock_windows(cx);
+        wake_glass_poll(cx);
     }
     on_message_loop(cx, || {
         let _ = rf_win::dock::band_backdrop::recover_after_wake();
@@ -2588,6 +2592,7 @@ fn open_dock(d: &monitors::Display, cx: &mut App) {
     }
     let dark = cx.try_global::<Env>().is_some_and(|e| e.dark);
     on_message_loop(cx, move || start_windows(setup, dark));
+    wake_glass_poll(cx);
     cx.refresh_windows();
 }
 
@@ -2675,9 +2680,10 @@ fn setup_jobs(dock: &Dock, geo: &Geo, desktop_only: bool) -> Vec<Setup> {
         .collect()
 }
 
-/// Styles, places and gives a region to the windows, shows them, then starts their glass (which needs a visible window). Called from
-/// the message loop.
+/// Styles, places and gives a region to the windows, shows them (cloaked while HyperGlass attaches so they never flash plain),
+/// then starts their glass (which needs a visible window). Called from the message loop (#3394).
 fn start_windows(setup: Vec<Setup>, dark: bool) {
+    let now = backdrop::now_ms();
     for s in &setup {
         if let Err(e) = island::make_island(s.job.hwnd) {
             log::warn!("dock: island style: {e:#}");
@@ -2687,11 +2693,14 @@ fn start_windows(setup: Vec<Setup>, dark: bool) {
             hit::set_region(s.job.hwnd, parts);
         }
         if s.show {
+            // Cloak before showing so the plain fallback fill never paints on screen or into
+            // Desktop Duplication before HyperGlass attaches and presents its first frame (#3394).
+            s.glass.borrow_mut().begin_opening_cloak(s.job.hwnd, s.show, now);
             island::set_visible(s.job.hwnd, true);
         }
     }
     for s in &setup {
-        s.glass.borrow_mut().start(s.job.hwnd, dark, s.unit, 0);
+        s.glass.borrow_mut().start(s.job.hwnd, dark, s.unit, now);
     }
 }
 
@@ -2777,7 +2786,11 @@ fn rehost_left(cx: &mut App) {
             view.update(cx, |v, cx| v.rehost(glass, cx));
         }
     }
+    let has_setup = !setup.is_empty();
     on_message_loop(cx, move || start_windows(setup, dark));
+    if has_setup {
+        wake_glass_poll(cx);
+    }
     request_layout(cx);
     apply_opaque(cx);
     let ids: Vec<_> = cx.try_global::<Host>().map(|h| h.docks.iter().map(|d| d.id).collect()).unwrap_or_default();
@@ -3159,6 +3172,7 @@ fn slide_tuck(mon: MonId, cx: &mut App) {
                     let by = bar_offset(edge, dock.slide_offset);
                     (x + by.0, y + by.1)
                 });
+                let hide_glasses: Vec<Rc<RefCell<IslandGlass>>> = if done && down { dock.placed.iter().map(|p| p.glass.clone()).collect() } else { Vec::new() };
                 on_message_loop(cx, move || {
                     for (h, r, moved) in to {
                         if done && down {
@@ -3168,6 +3182,9 @@ fn slide_tuck(mon: MonId, cx: &mut App) {
                         } else {
                             island::place(h, moved);
                         }
+                    }
+                    for g in hide_glasses {
+                        g.borrow_mut().end_opening_cloak();
                     }
                     if let Some((px, py)) = pill_pos.or(bar_pos) {
                         rf_win::dock::band_backdrop::move_monitor_pos(mon.0, px, py);
@@ -3298,11 +3315,11 @@ fn autohide_step(cx: &mut App) -> bool {
 
 fn wake_glass_poll(cx: &mut App) {
     cx.spawn(async move |cx| {
-        for _ in 0..40 {
-            cx.background_executor().timer(Duration::from_millis(30)).await;
+        for _ in 0..75 {
+            cx.background_executor().timer(Duration::from_millis(16)).await;
             let keep_going = cx.update(|cx| {
                 let Some(host) = cx.try_global::<Host>() else { return false };
-                let now = host.now_ms();
+                let now = backdrop::now_ms();
                 let mut changed = false;
                 let mut all_settled = true;
                 for p in host.docks.iter().flat_map(|d| &d.placed) {
@@ -4244,7 +4261,6 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
         prefs: prefs.clone(),
         settings_stamp: file_stamp(),
         switch_on: cx.try_global::<Settings>().is_some_and(|s| super::parts::host_wanted(s)),
-        started: Instant::now(),
         live: SizeLive::new(prefs.size.permille()),
         secondary_watch: None,
         autohide_watch: None,
@@ -4291,6 +4307,7 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
     }
     let dark = env.dark;
     on_message_loop(cx, move || start_windows(setup, dark));
+    wake_glass_poll(cx);
     if fullscreen || prefs.desktop_only {
         apply_visibility(MonId::HOME, cx);
     }
@@ -4431,7 +4448,7 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
         loop {
             let wait = cx.update(|cx| {
                 let host = cx.try_global::<Host>()?;
-                let now = host.now_ms();
+                let now = backdrop::now_ms();
                 let mut changed = false;
                 let mut all_settled = true;
                 for p in host.docks.iter().flat_map(|d| &d.placed) {
@@ -4537,6 +4554,20 @@ mod tests {
         let src = include_str!("host.rs").replace("\r\n", "\n");
         let made = src.split("fn open_island<").nth(1).unwrap().split("\n}\n").next().unwrap();
         assert!(made.contains("show: false,") && !made.contains(&["show: ", "true"].concat()));
+    }
+
+    #[test]
+    fn hidden_and_plain_islands_never_cloak_on_startup() {
+        use super::backdrop::should_cloak_on_start;
+        // Normal visible HyperGlass island cloaks before ShowWindow (#3394).
+        assert!(should_cloak_on_start(stands_on_screen(false, false, false), false, false, true));
+        // Fullscreen, auto-hide (tucked), and desktop_only islands never cloak or uncloak into visibility.
+        assert!(!should_cloak_on_start(stands_on_screen(false, true, false), false, false, true));
+        assert!(!should_cloak_on_start(stands_on_screen(false, false, true), false, false, true));
+        assert!(!should_cloak_on_start(stands_on_screen(true, false, false), false, false, true));
+        // Solid/plain and 0%-opacity islands skip cloaking even when visible.
+        assert!(!should_cloak_on_start(stands_on_screen(false, false, false), true, false, true));
+        assert!(!should_cloak_on_start(stands_on_screen(false, false, false), false, true, true));
     }
 
     #[test]
