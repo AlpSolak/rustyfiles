@@ -1465,8 +1465,8 @@ impl Engine {
                     w.freezable = on;
                 }
             }
-            // (the next turn looks at what every window is owed; the command itself ended the wait)
-            Cmd::CareChanged => {}
+            // Rescan right away on a foreground change so z-order flips do not wait for the next scan tick (#8499).
+            Cmd::CareChanged => self.scan_now = true,
             // (the scan's own clock is set back: the next turn, which comes at once, looks)
             Cmd::ScanNow => self.scan_now = true,
             Cmd::RevealStart => self.begin_reveal(),
@@ -1558,6 +1558,7 @@ impl Engine {
         }
         if thawed {
             self.last_activity = now;
+            self.scan_now = true;
         }
         super::set_not_front(self.wins.values().filter(|w| w.visible && w.care != Care::Front).map(|w| w.hwnd).collect());
     }
@@ -1891,6 +1892,7 @@ impl Engine {
         }
         if uncovered {
             self.last_activity = now;
+            self.scan_now = true;
         }
     }
 
@@ -2282,7 +2284,8 @@ impl Engine {
         self.last_scan = now;
         // the glass reads this far around itself; a window whose edge is nearer than that can show in the frost
         let margin = seen.iter().filter_map(|w| w.geo).map(|g| region_pad(g.scale())).max().unwrap_or(0) as i32;
-        let mine: BTreeSet<isize> = self.wins.keys().copied().collect();
+        // Only active windows need foreign windows above them left out; passing just those lets the scan stop early (#8499).
+        let mine: BTreeSet<isize> = seen.iter().map(|w| w.hwnd).collect();
         let (order, menus) = crossproc::scan(&mine);
         let wanted = crossproc::foreign_above(&order, margin);
         self.foreign.update(&wanted, now, wgc::is_window);
