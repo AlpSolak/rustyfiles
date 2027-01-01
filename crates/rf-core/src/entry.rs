@@ -708,6 +708,29 @@ mod tests {
         assert_eq!(&k.name[..k.stem_len()], "a");
     }
 
+    #[test]
+    fn every_extension_comes_back_lower_case_whatever_the_cache_holds() {
+        // the slot cache folds ASCII case in its hash: a digit folds onto a letter there,
+        // so these two must still come back as themselves, in either order
+        for name in ["a.e1", "a.eq", "a.E1", "a.EQ", "a.e1"] {
+            assert_eq!(&*Entry::new(name, EntryKind::File, 0, 0, 0, 0).ext, name[2..].to_lowercase());
+        }
+        // more distinct extensions than the slot cache holds, twice over, mixed case
+        for round in 0..2 {
+            for i in 0..1000 {
+                let name = if round == 0 { format!("f.e{i}") } else { format!("f.E{i}") };
+                assert_eq!(&*Entry::new(&name, EntryKind::File, 0, 0, 0, 0).ext, format!("e{i}"));
+            }
+        }
+        // long extensions that share a suffix, and ones that lower-case to a different length
+        assert_eq!(&*Entry::new("a.abcdefghij", EntryKind::File, 0, 0, 0, 0).ext, "abcdefghij");
+        assert_eq!(&*Entry::new("a.xbcdefghij", EntryKind::File, 0, 0, 0, 0).ext, "xbcdefghij");
+        assert_eq!(&*Entry::new("a.İ", EntryKind::File, 0, 0, 0, 0).ext, "i̇");
+        assert_eq!(&*Entry::new("a.\u{212A}", EntryKind::File, 0, 0, 0, 0).ext, "k");
+        assert_eq!(&*Entry::new("a.K", EntryKind::File, 0, 0, 0, 0).ext, "k");
+        assert_eq!(&*Entry::new("folder", EntryKind::Dir, 0, 0, 0, 0).ext, "");
+    }
+
     /// Issue 1298: an Open/Save dialog's type filter keeps shortcuts, which may lead to a folder (Windows' own dialog shows them);
     /// a folder picker still lists folders only.
     #[test]
@@ -989,31 +1012,122 @@ mod regex_filter_tests {
     }
 }
 
+/// A cheap hasher for the extension map below (FxHash-style rotate and multiply). The keys are
+/// a local folder's extensions and the map is capped, so SipHash's hash-flooding resistance
+/// buys nothing here; it was most of the per-entry lookup cost.
+#[derive(Default)]
+struct ExtHasher(u64);
+
+impl ExtHasher {
+    fn add(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+impl std::hash::Hasher for ExtHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            self.add(u64::from_le_bytes(bytes[..8].try_into().expect("8 bytes")));
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            self.add(u32::from_le_bytes(bytes[..4].try_into().expect("4 bytes")) as u64);
+            bytes = &bytes[4..];
+        }
+        for &b in bytes {
+            self.add(b as u64);
+        }
+    }
+    fn write_u8(&mut self, n: u8) {
+        self.add(n as u64);
+    }
+    fn write_usize(&mut self, n: usize) {
+        self.add(n as u64);
+    }
+}
+
 /// One `Arc` per extension and listing thread instead of one per entry: a folder of 100,000
 /// photos holds a handful of different extensions, each then counted, not copied.
+///
+/// A 128-slot direct-mapped cache sits in front of the capped map: the handful of extensions a
+/// folder actually holds hit one slot compare (ASCII case folded in the hash and the compare,
+/// so `.JPG` allocates nothing), and the map still holds the long tail (hashes, numbered
+/// parts), so a folder with more distinct extensions than slots does not allocate per entry.
+/// A slot is only filled while empty, never replaced: replacing on collision made
+/// distinct-heavy folders thrash the slots (measured slower than the map alone), while
+/// first-come slots keep the common extensions and let the rest fall through to the map.
+/// The map returns the same `Arc` as before, so identity is unchanged while it holds the key.
 fn shared_ext(raw: &str) -> Arc<str> {
     use std::cell::RefCell;
     use std::collections::HashMap;
-    thread_local! {
-        static EXTS: RefCell<HashMap<Box<str>, Arc<str>>> = RefCell::new(HashMap::new());
+    type ExtMap = HashMap<Box<str>, Arc<str>, std::hash::BuildHasherDefault<ExtHasher>>;
+    // folders and extensionless files are the commonest case of all: one shared empty `Arc`,
+    // no lookup (the map's empty-key lookup was by far its slowest)
+    if raw.is_empty() {
+        static EMPTY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
+        return EMPTY.get_or_init(|| "".into()).clone();
     }
-    // most extensions are lower-case already: no allocation to look them up
+    thread_local! {
+        static EXTS: RefCell<([Option<Arc<str>>; 128], ExtMap)> =
+            RefCell::new((std::array::from_fn(|_| None), ExtMap::default()));
+    }
+    // pack the bytes (ASCII case folded) into one word for the slot; the fold is hash-only,
+    // the compare below is exact, so a digit folding onto a letter can only cost a collision
+    let mut ascii = true;
+    let mut word = raw.len() as u64;
+    for &b in raw.as_bytes() {
+        ascii &= b < 128;
+        word = (word << 8) | (b | 0x20) as u64;
+    }
     let lower;
-    let key: &str = if raw.bytes().any(|b| b.is_ascii_uppercase()) || !raw.is_ascii() {
-        lower = raw.to_lowercase();
-        &lower
+    let key: Option<&str> = if ascii {
+        None
     } else {
-        raw
+        lower = raw.to_lowercase();
+        word = lower.len() as u64;
+        for &b in lower.as_bytes() {
+            word = (word << 8) | b as u64;
+        }
+        Some(&lower)
     };
+    let slot = ((word.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 57) & 127) as usize;
     EXTS.with(|m| {
         let mut m = m.borrow_mut();
-        if let Some(a) = m.get(key) {
-            return a.clone();
+        if let Some(a) = &m.0[slot] {
+            let hit = match key {
+                Some(k) => a.len() == k.len() && &**a == k,
+                None => a.len() == raw.len() && a.eq_ignore_ascii_case(raw),
+            };
+            if hit {
+                return a.clone();
+            }
+        }
+        let owned;
+        let key: &str = match key {
+            Some(k) => k,
+            None if raw.bytes().any(|b| b.is_ascii_uppercase()) => {
+                owned = raw.to_ascii_lowercase();
+                &owned
+            }
+            None => raw,
+        };
+        if let Some(a) = m.1.get(key) {
+            let a = a.clone();
+            if m.0[slot].is_none() {
+                m.0[slot] = Some(a.clone());
+            }
+            return a;
         }
         let a: Arc<str> = key.into();
-        // long-tail extensions (hashes, numbered parts) must not grow it without bound
-        if m.len() < 4096 {
-            m.insert(key.into(), a.clone());
+        // long-tail extensions must not grow the map without bound
+        if m.1.len() < 4096 {
+            m.1.insert(key.into(), a.clone());
+        }
+        if m.0[slot].is_none() {
+            m.0[slot] = Some(a.clone());
         }
         a
     })
