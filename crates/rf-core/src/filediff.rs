@@ -315,12 +315,18 @@ fn scan(a: &mut impl Read, b: &mut impl Read, mut at: u64, mut skipping: bool, c
         }
         let (na, nb) = (fill(a, &mut ba)?, fill(b, &mut bb)?);
         let n = na.min(nb);
-        for i in 0..n {
-            let differ = ba[i] != bb[i];
-            if skipping {
-                skipping = differ;
-            } else if differ {
-                return Ok(Some(at + i as u64));
+        // Comparing slices lets the standard library skip equal blocks at word/vector speed.
+        // A nonempty equal block also ends the run that next_difference was skipping.
+        if n > 0 && ba[..n] == bb[..n] {
+            skipping = false;
+        } else {
+            for i in 0..n {
+                let differ = ba[i] != bb[i];
+                if skipping {
+                    skipping = differ;
+                } else if differ {
+                    return Ok(Some(at + i as u64));
+                }
             }
         }
         if na != nb {
@@ -557,6 +563,20 @@ mod tests {
         let next = |at| next_difference(&mut Cursor::new(&a), &mut Cursor::new(&b), at, &never).unwrap();
         assert_eq!(next(2), Some(4));
         assert_eq!(next(4), None);
+    }
+
+    #[test]
+    fn identical_chunks_between_difference_runs_and_unequal_lengths() {
+        let a = vec![7u8; CHUNK * 3 + 3];
+        let mut b = a.clone();
+        b[..CHUNK].fill(8);
+        b[CHUNK * 2 + 2] = 9;
+        assert_eq!(bytes_first(&a, &b), Some(0));
+        assert_eq!(next_difference(&mut Cursor::new(&a), &mut Cursor::new(&b), 0, &never).unwrap(), Some((CHUNK * 2 + 2) as u64));
+        b.push(8);
+        assert_eq!(next_difference(&mut Cursor::new(&a), &mut Cursor::new(&b), (CHUNK * 2 + 2) as u64, &never).unwrap(), Some(a.len() as u64));
+        assert_eq!(next_difference(&mut Cursor::new(&a), &mut Cursor::new(&b), a.len() as u64, &never).unwrap(), None);
+        assert_eq!(bytes_first(&a, &a), None);
     }
 
     #[test]
