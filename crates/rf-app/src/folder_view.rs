@@ -7970,7 +7970,9 @@ impl FolderView {
         match self.grid_style {
             GridStyle::Tiles => GRID_SIZES[self.grid_size as usize].2,
             GridStyle::Cards => 96,
-            GridStyle::List => 32,
+            // (no step of its own, `picture_px` makes it the pixels the 20 px icon takes: Windows' 32 px drawing shrunk to 20 was
+            // blurred, issue 8794)
+            GridStyle::List => 20,
             // (a picture's own thumbnail is asked for at its row's size, `photo_cell`; this is for the tiles of the others)
             GridStyle::Photos => GRID_SIZES[0].2,
         }
