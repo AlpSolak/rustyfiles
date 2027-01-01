@@ -4332,6 +4332,20 @@ impl Workspace {
         self.active_tab().clone()
     }
 
+    pub(crate) fn is_dual_pane(&self) -> bool {
+        self.tabs.get(self.active).is_some_and(|t| t.right.is_some())
+    }
+
+    pub(crate) fn can_toggle_dual_pane(&self, cx: &App) -> bool {
+        self.tabs.get(self.active).is_some_and(|t| {
+            t.right.is_some() || dual_pane_allowed(self.picker.is_some(), matches!(t.left.read(cx).location(), Location::Settings))
+        })
+    }
+
+    pub(crate) fn is_shelf_open(&self) -> bool {
+        self.shelf_open
+    }
+
     /// Settings → "dual_pane_tab_card": the pointer came onto (`on`) or left a dual-pane tab (`key`: its left pane). Coming from
     /// outside the tabs the card opens after a moment, so a pointer on its way past the tab bar opens none; from another tab's card it
     /// is there at once, without folding out again, so moving along the tabs does not make it flicker. Leaving, it folds away.
@@ -10675,7 +10689,7 @@ impl Workspace {
                 button.w(command_width)
             }
         };
-        let drop = |id: &'static str, icon: L, label: Option<&'static str>, tip: &'static str, enabled: bool, look: crate::toolbar_layout::Look, cx: &mut Context<Self>, which: fn(&Self, &App) -> crate::ctx_menu::BarMenu| {
+        let drop = |id: &'static str, icon: L, label: Option<&'static str>, tip: &'static str, enabled: bool, look: crate::toolbar_layout::Look, cx: &mut Context<Self>, which: fn(&Self, &Context<Self>) -> crate::ctx_menu::BarMenu| {
             // (a word of its own, or the tooltip's: "Sırala ve gruplandır")
             let label: Option<SharedString> = look.word_shown(label.is_some()).then(|| label.map(SharedString::from).unwrap_or_else(|| crate::i18n::t(tip).into()));
             // (where the button stands, so its menu can open on its left edge: a click carries no bounds, issue 1876)
@@ -10928,7 +10942,12 @@ impl Workspace {
                 // (in the Explorer look only: in the other one they stand in the right group)
                 "sort" => on("sort").then(|| drop("cb-sort", L::ArrowUpDown, sort_label, "Sırala ve gruplandır", can_organize, look("sort"), cx, |_, _| crate::ctx_menu::BarMenu::Sort).into_any_element()),
                 "view" => on("view").then(|| {
-                    drop("cb-view", L::LayoutGrid, view_label, "Görünüm", true, look("view"), cx, move |this, _| crate::ctx_menu::BarMenu::View { dual: this.tabs[this.active].right.is_some(), shelf: this.shelf_open }).into_any_element()
+                    drop("cb-view", L::LayoutGrid, view_label, "Görünüm", true, look("view"), cx, move |this, cx| crate::ctx_menu::BarMenu::View {
+                        workspace: cx.entity().downgrade(),
+                        dual: this.is_dual_pane(),
+                        can_split: this.can_toggle_dual_pane(cx),
+                        shelf: this.is_shelf_open(),
+                    }).into_any_element()
                 }),
                 _ => None,
             };
@@ -11177,7 +11196,12 @@ impl Workspace {
                         }),
                         "sort" => (!windows_theme && on("sort")).then(|| drop("cb-sort", L::ArrowUpDown, None, "Sırala ve gruplandır", can_organize, look("sort"), cx, |_, _| crate::ctx_menu::BarMenu::Sort).into_any_element()),
                         "view" => (!windows_theme && on("view")).then(|| {
-                            drop("cb-view", L::LayoutGrid, None, "Görünüm", true, look("view"), cx, move |this, _| crate::ctx_menu::BarMenu::View { dual: this.tabs[this.active].right.is_some(), shelf: this.shelf_open }).into_any_element()
+                            drop("cb-view", L::LayoutGrid, None, "Görünüm", true, look("view"), cx, move |this, cx| crate::ctx_menu::BarMenu::View {
+                                workspace: cx.entity().downgrade(),
+                                dual: this.is_dual_pane(),
+                                can_split: this.can_toggle_dual_pane(cx),
+                                shelf: this.is_shelf_open(),
+                            }).into_any_element()
                         }),
                         // (the line before it stays with it, wherever it stands)
                         "preview" => on("preview").then(|| {
