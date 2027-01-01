@@ -57,6 +57,25 @@ pub(crate) fn remember_session(cx: &mut App) {
     }
 }
 
+/// The windows of a restart, or else those of the last quit. Says how many were opened.
+pub(crate) fn reopen_all(cx: &mut App) -> usize {
+    match reopen(cx) {
+        0 => reopen_session(cx),
+        n => {
+            // (a restart writes both files: the other one must not bring these windows back at a later start)
+            forget_session();
+            n
+        }
+    }
+}
+
+/// Lets the windows of the last quit go: this start does not open them, and a later one must not either.
+pub(crate) fn forget_session() {
+    if let Some(path) = session_file() {
+        let _ = take_with_age(&path, 0, None);
+    }
+}
+
 /// Opens the windows saved by [`remember_session`] when "Continue where you left off" is enabled, and says how many there were.
 pub(crate) fn reopen_session(cx: &mut App) -> usize {
     let windows = session_file().map(|p| take_with_age(&p, 0, None)).unwrap_or_default();

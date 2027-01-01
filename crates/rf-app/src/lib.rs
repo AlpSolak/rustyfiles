@@ -2457,9 +2457,10 @@ pub fn main() {
                     }
                     let _ = cx.update(|cx| {
                         if no_session {
+                            restart_windows::forget_session();
                             // A window saved before an update can contain the same crashing tab (issue 8143).
                             let _ = open_main_window_handle(workspace::WindowStart::WithoutSession, None, None, cx);
-                        } else if (restart_windows::reopen(cx) == 0 && restart_windows::reopen_session(cx) == 0) || first.is_some() {
+                        } else if restart_windows::reopen_all(cx) == 0 || first.is_some() {
                             // After a restart, open an explicitly requested folder alongside the restored windows (issue 5132).
                             open_main_window(first, None, None, cx);
                         }
