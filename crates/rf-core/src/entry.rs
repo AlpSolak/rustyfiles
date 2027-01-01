@@ -156,10 +156,45 @@ impl Picks {
                 && self.since_ms.is_none_or(|since| changed >= since)
                 && (self.sizes.is_empty() || self.sizes.iter().any(|(least, most)| (*least..=*most).contains(&e.size)))
                 && match &self.tagged {
-                    Some(Tagged::Names(names)) => names.contains(&e.name.to_lowercase()) != self.without_tagged,
+                    Some(Tagged::Names(names)) => tagged_name(names, &e.name) != self.without_tagged,
                     Some(Tagged::Paths(_)) | None => true,
                 }
     }
+}
+
+/// Is `name`, lower-cased, one of the tagged `names` (themselves lower case, made with
+/// `to_lowercase` where the strip builds the set)? A name that is plain ASCII with no capital in
+/// it is its own lower case, so it is looked up as it stands; any other name is lower-cased into
+/// a buffer kept per thread, so filtering a folder makes no string per file. The one name that
+/// still makes its own string is one with a capital sigma: `str::to_lowercase` writes a final
+/// `ς` where `char::to_lowercase` writes `σ`, and the set holds what `str::to_lowercase` wrote.
+fn tagged_name(names: &std::collections::HashSet<String>, name: &str) -> bool {
+    if !name.bytes().any(|b| !b.is_ascii() || b.is_ascii_uppercase()) {
+        return names.contains(name);
+    }
+    if name.contains('Σ') {
+        return names.contains(&name.to_lowercase());
+    }
+    thread_local! {
+        static LOWERED: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    }
+    LOWERED.with(|buf| {
+        let mut buf = buf.borrow_mut();
+        buf.clear();
+        if name.is_ascii() {
+            buf.push_str(name);
+            buf.make_ascii_lowercase();
+        } else {
+            for c in name.chars() {
+                if c.is_ascii() {
+                    buf.push(c.to_ascii_lowercase());
+                } else {
+                    buf.extend(c.to_lowercase());
+                }
+            }
+        }
+        names.contains(buf.as_str())
+    })
 }
 
 /// Visibility filter applied on top of a listing.
@@ -193,11 +228,12 @@ impl Filter {
     }
 
     /// The indices of `sorted` whose entries the filter accepts, in the same order as `sorted`.
-    /// For a large list with a query or dialog patterns the pass is spread over the cores.
+    /// For a large list with a query, dialog patterns, hidden names or tagged names to look up,
+    /// the pass is spread over the cores.
     pub fn filter_indices(&self, entries: &[Entry], sorted: &[u32]) -> Vec<u32> {
         const SPREAD_FROM: usize = 20_000;
         let plan = self.prepare();
-        let expensive = !self.query.is_empty() || !self.patterns.is_empty() || !self.hide_names.is_empty();
+        let expensive = !self.query.is_empty() || !self.patterns.is_empty() || !self.hide_names.is_empty() || matches!(self.picks.tagged, Some(Tagged::Names(_)));
         if expensive && sorted.len() >= SPREAD_FROM && rayon::current_num_threads() > 1 {
             use rayon::prelude::*;
             sorted.par_iter().copied().filter(|&i| plan.accepts(&entries[i as usize])).collect()
@@ -850,6 +886,22 @@ mod tests {
         let tagged = Some(Tagged::Names(std::sync::Arc::new(["new.png".to_string()].into())));
         assert_eq!(kept(Picks { tagged: tagged.clone(), ..Default::default() }), [2, 3]);
         assert_eq!(kept(Picks { tagged, without_tagged: true, ..Default::default() }), [0, 1, 3]);
+    }
+
+    /// The tagged names are the set the strip made with `to_lowercase`, so a name is found
+    /// however its capitals are written: plain lower case as it stands, capitals lowered in the
+    /// kept buffer, and a final capital sigma as the `ς` `to_lowercase` writes, not `σ`.
+    #[test]
+    fn a_tagged_name_is_found_however_its_capitals_are_written() {
+        let names = ["notes-1.txt", "img_000123.jpg", "çalışma.docx", "i̇şlem.txt", "οδος"];
+        let tagged = Some(Tagged::Names(std::sync::Arc::new(names.iter().map(|n| n.to_string()).collect())));
+        let f = Filter { picks: Picks { tagged, ..Default::default() }, ..Default::default() };
+        for name in ["notes-1.txt", "Notes-1.TXT", "IMG_000123.JPG", "Çalışma.DOCX", "İŞLEM.TXT", "ΟΔΟΣ"] {
+            assert!(f.accepts(&Entry::new(name, EntryKind::File, 0, 0, 0, 0)), "{name}");
+        }
+        for name in ["notes-2.txt", "IMG_000124.JPG", "ΟΔΟΣ.txt"] {
+            assert!(!f.accepts(&Entry::new(name, EntryKind::File, 0, 0, 0, 0)), "{name}");
+        }
     }
 
     /// Filtering a big list in parallel keeps the listing order and never differs from the
