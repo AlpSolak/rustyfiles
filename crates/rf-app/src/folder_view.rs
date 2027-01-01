@@ -2523,6 +2523,14 @@ fn retain_visible_selection(selected: &mut HashSet<u32>, visible: &[u32]) {
     if selected.is_empty() {
         return;
     }
+    // A filter that leaves far fewer rows than are selected: test those rows against the
+    // selection instead of walking every selected index to drop the ones now hidden.
+    if visible.len() < selected.len() / 8 {
+        let keep: Vec<u32> = visible.iter().copied().filter(|i| selected.contains(i)).collect();
+        selected.clear();
+        selected.extend(keep);
+        return;
+    }
     // One selected item is a single membership test, and a few of them are cheaper to look up
     // in the list directly. For many (Select all, a box), mark the visible indices once in a
     // bitset kept per thread instead of hashing the whole list into a new HashSet every view.
@@ -2584,6 +2592,17 @@ mod visible_selection_tests {
         let mut selected = HashSet::from([1, 5, 7, u32::MAX]);
         retain_visible_selection(&mut selected, &[9, 5, 1, 5]);
         assert_eq!(selected, HashSet::from([1, 5]));
+    }
+
+    #[test]
+    fn a_narrow_filter_keeps_only_the_selected_rows_it_shows() {
+        let mut selected: HashSet<u32> = (0..100_000).collect();
+        selected.insert(u32::MAX);
+        retain_visible_selection(&mut selected, &[7, 7, 90_000, 500_000, 4]);
+        assert_eq!(selected, HashSet::from([4, 7, 90_000]));
+        let mut selected: HashSet<u32> = (0..100_000).collect();
+        retain_visible_selection(&mut selected, &[]);
+        assert!(selected.is_empty());
     }
 
     #[test]
