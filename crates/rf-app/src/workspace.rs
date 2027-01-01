@@ -4090,7 +4090,14 @@ impl Workspace {
                 let a = named.active.min(this.tabs.len() - 1);
                 this.activate(a, window, cx);
             }
+            // (two starts in a row ended soon after their tabs came back: Home, or no start would ever get past them, issue 8143.
+            // The tabs wait under Ctrl+Shift+T.)
+            (None, None) if prefs.startup == crate::settings::StartupPref::Continue && !prefs.session_tabs.is_empty() && crate::start_crashes::take() => {
+                this.closed.extend(prefs.session_tabs.iter().filter_map(|t| parse_location(t)));
+                this.open_tab(Location::Home, window, cx);
+            }
             (None, None) if prefs.startup == crate::settings::StartupPref::Continue && !prefs.session_tabs.is_empty() => {
+                crate::start_crashes::tabs_restored();
                 this.append_session_tabs(&prefs.session_tabs, &prefs.session_panes, window, cx);
                 this.apply_marks(0, &prefs.session_tab_marks);
                 // (a list of another length belongs to other tabs: these count from now)

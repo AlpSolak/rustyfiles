@@ -180,6 +180,7 @@ mod taskbar_preview;
 #[cfg(windows)]
 mod update_splash;
 mod shelf_view;
+mod start_crashes;
 mod status_center;
 mod stopped_drives;
 mod usb_hotkey;
@@ -344,6 +345,7 @@ pub(crate) fn install_panic_log() {
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         rf_win::handover::trace("panic (see crash.log)");
+        start_crashes::on_panic();
         if let Some(dir) = crate::settings::app_dir() {
             let _ = std::fs::create_dir_all(&dir);
             let bt = std::backtrace::Backtrace::force_capture();
