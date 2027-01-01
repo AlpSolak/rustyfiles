@@ -435,6 +435,47 @@ pub fn state_for_child(status: &GitStatus, dir: &Path, name: &str) -> Option<Fil
     status.dirs.get(&child).copied()
 }
 
+/// What every child of one listed folder shares, worked out once for the folder instead of
+/// once per row: the folder's repo-relative path, and the untracked / ignored state its
+/// children inherit when the folder is, or lies inside, a collapsed untracked / ignored
+/// folder. A row then costs one join and at most two map lookups (its own entry, then the
+/// folder aggregate), where asking [`state_for_child`] per row also re-derived the relative
+/// path and hashed the child and every ancestor of it again, every frame.
+pub struct ChildStates {
+    rel: Option<PathBuf>,
+    inherited: Option<FileState>,
+}
+
+/// The shared half of [`state_for_child`] for the children of `dir`; pair with
+/// [`state_for_child_in`] for each entry name in it.
+pub fn child_states(status: &GitStatus, dir: &Path) -> ChildStates {
+    let rel = rel_to(&status.root, dir);
+    // Inside a collapsed untracked / ignored folder? The nearest such ancestor of the
+    // folder itself (the folder included) is what every child inherits.
+    let inherited = rel.as_deref().and_then(|rel| {
+        rel.ancestors()
+            .take_while(|a| !a.as_os_str().is_empty())
+            .find_map(|a| match status.files.get(a) {
+                Some(&s @ (FileState::Untracked | FileState::Ignored)) => Some(s),
+                _ => None,
+            })
+    });
+    ChildStates { rel, inherited }
+}
+
+/// [`state_for_child`] for an entry `name` (a single entry name, as listed) in the folder
+/// `children` was made for.
+pub fn state_for_child_in(status: &GitStatus, children: &ChildStates, name: &str) -> Option<FileState> {
+    let child = children.rel.as_deref()?.join(name);
+    if let Some(&s) = status.files.get(&child) {
+        return Some(s);
+    }
+    if let Some(s) = children.inherited {
+        return Some(s);
+    }
+    status.dirs.get(&child).copied()
+}
+
 /// The different states the direct children of `dir` show (what [`state_for_child`] answers for them), found from the status
 /// alone and not child by child: for a list that wants to know what its status column will hold. Empty: every child is clean, or
 /// `dir` is not in the repository.
@@ -464,7 +505,7 @@ pub fn states_in(status: &GitStatus, dir: &Path) -> Vec<FileState> {
 mod states_in_tests {
     use std::path::{Path, PathBuf};
 
-    use super::{FileState, GitStatus, state_for_child, states_in};
+    use super::{FileState, GitStatus, child_states, state_for_child, state_for_child_in, states_in};
 
     fn status() -> GitStatus {
         let mut st = GitStatus { root: PathBuf::from(r"C:\repo"), ..Default::default() };
@@ -495,6 +536,33 @@ mod states_in_tests {
             if let Some(s) = state_for_child(&st, Path::new(r"C:\repo\src"), name) {
                 assert!(src.contains(&s), "{name}: what a row shows is among the states measured");
             }
+        }
+    }
+
+    #[test]
+    fn hoisted_child_states_answer_what_state_for_child_does() {
+        // one of each: clean, modified, a folder by what is under it, untracked and
+        // ignored folders and what is inside them, and a folder outside the repository
+        let mut st = status();
+        st.files.insert(PathBuf::from("target"), FileState::Ignored);
+        st.reindex();
+        let cases: &[(&str, &str, Option<FileState>)] = &[
+            (r"C:\repo", "README.md", None),
+            (r"C:\repo", "top.txt", Some(FileState::Deleted)),
+            (r"C:\repo\src", "a.rs", Some(FileState::Modified)),
+            (r"C:\repo", "src", Some(FileState::Modified)),
+            (r"C:\repo\src", "deep", Some(FileState::Modified)),
+            (r"C:\repo", "notes", Some(FileState::Untracked)),
+            (r"C:\repo\notes", "f.txt", Some(FileState::Untracked)),
+            (r"C:\repo\notes\sub", "f.txt", Some(FileState::Untracked)),
+            (r"C:\repo", "target", Some(FileState::Ignored)),
+            (r"C:\repo\target", "build.bin", Some(FileState::Ignored)),
+            (r"C:\repo\target\debug", "build.bin", Some(FileState::Ignored)),
+            (r"D:\elsewhere", "src", None),
+        ];
+        for (dir, name, want) in cases {
+            assert_eq!(state_for_child(&st, Path::new(dir), name), *want, "{dir} {name}");
+            assert_eq!(state_for_child_in(&st, &child_states(&st, Path::new(dir)), name), *want, "hoisted {dir} {name}");
         }
     }
 

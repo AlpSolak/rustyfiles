@@ -12969,6 +12969,10 @@ impl FolderView {
         let prop_ctx = self.props_row_ctx(cx);
         // the marks of a compared split tab (Shift+F2)
         let compare_marks = self.compare_marks(cx);
+        // The Git state of a row whose parent is the listed folder: what every such row shares (the folder's
+        // repo-relative path and the state inherited from a collapsed untracked / ignored folder) is worked out
+        // once here, not per row per frame. Rows from another parent (search results) ask the old way.
+        let git_here = self.git.as_ref().and_then(|g| self.location().path().map(|d| rf_win::git::child_states(g, d)));
         let mut shown: Option<(usize, usize)> = None;
         let mut out = Vec::with_capacity(range.len());
         for r in range {
@@ -13041,7 +13045,15 @@ impl FolderView {
             let overlay = self.overlay_of(ei, row_icons.side, cx);
             let mut sync_icons = self.sync_icons(ei, vi, col_sync, false, &p, cx);
             let e = &self.entries[ei as usize];
-            let git_state = self.git.as_ref().and_then(|g| rf_win::git::state_for_child(g, self.parent_of(ei)?, &e.name));
+            let git_state = self.git.as_ref().and_then(|g| {
+                let dir = self.parent_of(ei)?;
+                // `parent_of` hands back the location's own path for an ordinary listing, so this is the listed
+                // folder's rows; anything else (a search result's own parent) falls back to asking per row
+                match (&git_here, self.location().path()) {
+                    (Some(children), Some(here)) if std::ptr::eq(dir, here) => rf_win::git::state_for_child_in(g, children, &e.name),
+                    _ => rf_win::git::state_for_child(g, dir, &e.name),
+                }
+            });
             let git_cell = col_git.then(|| {
                 let (label, color) = match git_state {
                     Some(st) => (git_label(st), git_style(st).1),
@@ -13049,20 +13061,18 @@ impl FolderView {
                 };
                 div().w(px(cw[5])).flex_shrink_0().px_2().flex().text_color(color).whitespace_nowrap().overflow_hidden().text_ellipsis().child(Self::held_text(label, cx))
             });
-            let git_badge = (!col_git).then_some(()).and(self.git.as_ref()).and_then(|g| {
-                let dir = self.parent_of(ei)?;
-                let st = rf_win::git::state_for_child(g, dir, &e.name)?;
+            // (the badge beside the name when the Git column is off: the state the row already worked out above,
+            // not a second asking of it)
+            let git_badge = (!col_git).then_some(git_state).flatten().map(|st| {
                 let (letter, color) = git_style(st);
-                Some(
-                    div()
-                        .flex_shrink_0()
-                        .px_1()
-                        .rounded(px(3.))
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(color)
-                        .child(letter),
-                )
+                div()
+                    .flex_shrink_0()
+                    .px_1()
+                    .rounded(px(3.))
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(color)
+                    .child(letter)
             });
             // commit columns: only for the current folder's own children
             let commit = vis
