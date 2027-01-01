@@ -2028,15 +2028,16 @@ impl FolderView {
             None
         };
         let item = |id: u32, label: &str| ExtraItem { id, label: label.to_string(), enabled: true };
+        let keys = |label: &str, built_in: &str| crate::keymap_editor::native_label(label, built_in, cx);
         let shares = self.lists_shares();
         let extra: Vec<ExtraItem> = if background {
             vec![
                 // (Explorer's own Refresh row is its view's, not the folder's: the shell's menu for a folder's background comes
                 // without it, so with "Always the classic Windows menu" on there was no Refresh in any folder, issue 3696)
-                item(MENU_REFRESH, t!("Yenile\tCtrl+R")),
-                ExtraItem { enabled: !shares, ..item(MENU_NEW_FOLDER, t!("Yeni klasör\tCtrl+Shift+N")) },
+                item(MENU_REFRESH, &keys(t!("Yenile\tCtrl+R"), "Ctrl+R")),
+                ExtraItem { enabled: !shares, ..item(MENU_NEW_FOLDER, &keys(t!("Yeni klasör\tCtrl+Shift+N"), "Ctrl+Shift+N")) },
                 ExtraItem { enabled: !shares, ..item(MENU_NEW_TEXT, t!("Yeni metin belgesi")) },
-                ExtraItem { id: MENU_PASTE, label: t!("Yapıştır\tCtrl+V").into(), enabled: !shares && (cloud_clipboard() || crate::archive_view::can_paste()) },
+                ExtraItem { id: MENU_PASTE, label: keys(t!("Yapıştır\tCtrl+V"), "Ctrl+V"), enabled: !shares && (cloud_clipboard() || crate::archive_view::can_paste()) },
                 item(MENU_TERMINAL, crate::ctx_menu::terminal_labels().0),
                 item(MENU_TERMINAL_ADMIN, crate::ctx_menu::terminal_labels().1),
                 item(MENU_COPY_PATH, t!("Yolu kopyala")),
@@ -2053,13 +2054,13 @@ impl FolderView {
                 v.push(item(MENU_TERMINAL, crate::ctx_menu::terminal_labels().0));
                 v.push(item(MENU_TERMINAL_ADMIN, crate::ctx_menu::terminal_labels().1));
             }
-            v.push(item(MENU_COPY_PATH, t!("Yolu kopyala\tCtrl+Shift+C")));
+            v.push(item(MENU_COPY_PATH, &keys(t!("Yolu kopyala\tCtrl+Shift+C"), "Ctrl+Shift+C")));
             v.push(item(MENU_COPY_NAME, t!("Adı kopyala")));
             if !single_dir {
                 v.push(item(MENU_COPY_STEM, t!("Adı uzantısız kopyala")));
             }
             if !self.is_search() && crate::bulk_rename::can_bulk_rename(&items) {
-                v.push(item(MENU_BULK_RENAME, t!("Toplu yeniden adlandır…\tF2")));
+                v.push(item(MENU_BULK_RENAME, &keys(t!("Toplu yeniden adlandır…\tF2"), "F2")));
             }
             if !items.is_empty() && items.iter().all(|p| rf_archive::is_supported(p)) {
                 v.push(item(MENU_EXTRACT_HERE, t!("Buraya çıkar")));
@@ -2087,7 +2088,7 @@ impl FolderView {
             } else if cx.global::<crate::tags::Tags>().0.any_tagged(&items) {
                 v.push(item(MENU_CLEAR_TAGS, t!("Tüm etiketleri kaldır")));
             }
-            v.push(item(MENU_SHELF, t!("Rafa ekle\tCtrl+Shift+S")));
+            v.push(item(MENU_SHELF, &keys(t!("Rafa ekle\tCtrl+Shift+S"), "Ctrl+Shift+S")));
             // as in our own menu, where it is a submenu (issue 1074: "Send with Ferry" was missing with "Always the classic
             // Windows menu" on); here it opens a second menu with the devices, as "Tag…" does
             if crate::ferry::running(cx) && !items.iter().any(|p| crate::archive_view::split(p).is_some() && !p.exists()) {
