@@ -1013,6 +1013,11 @@ const RANK_TURKISH_I: u32 = 0x1000 + (b'i' - b'a') as u32 * 4 - 2;
 ///   whose place in the alphabet a code point cannot name (Han, kana, accented Latin).
 #[inline]
 fn rank(c: char) -> u32 {
+    // The table above already holds every ASCII weight; the branches below are for the rest.
+    // (`natural_cmp` and a mixed name's key still weigh their ASCII characters through here.)
+    if c.is_ascii() {
+        return if c == 'I' && TURKISH.load(AtomicOrdering::Relaxed) { RANK_TURKISH_I } else { RANK_ASCII[c as usize] };
+    }
     const LETTERS: u32 = 0x1000;
     const DIGITS: u32 = 0x100;
     let r = |b: char| LETTERS + (b as u32 - 'a' as u32) * 4;
