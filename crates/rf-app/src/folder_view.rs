@@ -2544,7 +2544,7 @@ pub struct FolderView {
     col_save_gen: u64,
     /// What the automatic columns measure in this listing, and what that measurement was made for (`auto_cols.rs`).
     auto_cols: auto_cols::AutoCols,
-    auto_key: Option<auto_cols::Key>,
+    auto_cache: Option<auto_cols::Cache>,
     pub(crate) grid_style: GridStyle,
     content_width: Pixels,
     /// What stood beside the list in the window (the sidebar, the preview pane, the other pane…) when it was drawn last, as the window
@@ -2589,6 +2589,10 @@ pub struct FolderView {
     sorted_cache: Option<(SortSpec, u64, Arc<Vec<u32>>)>,
     /// Changes whenever `entries` do (cache key of `sorted_cache`).
     entries_gen: u64,
+    /// Which listing `entries` is: it changes when the listing is replaced or changed in place (a reload, the watcher,
+    /// measured folder sizes), not when a streamed batch is added to it. The automatic columns' scan grows only
+    /// within one listing (`auto_cols.rs`).
+    entries_listing: u64,
     /// The sort of a big folder made off the interface thread (see `rebuild_after_sort`) and the number it was started under: a
     /// result is used only while nothing else has started or installed a view since.
     view_task: Option<Task<()>>,
@@ -3243,7 +3247,7 @@ impl FolderView {
             col_dragged: 0,
             col_save_gen: 0,
             auto_cols: Default::default(),
-            auto_key: None,
+            auto_cache: None,
             grid_style: GridStyle::Tiles,
             // the width last measured: a new tab drawn first at a made-up width laid Home's tiles out in other columns for one frame,
             // and they jumped to their size on the next (issue 607)
@@ -3255,6 +3259,7 @@ impl FolderView {
             entries: Arc::new(Vec::new()),
             sorted_cache: None,
             entries_gen: 0,
+            entries_listing: 0,
             view_task: None,
             view_job: 0,
             reveal_after_sort: false,
@@ -4922,6 +4927,7 @@ impl FolderView {
         let n = entries.len();
         self.entries = entries;
         self.entries_gen += 1;
+        self.entries_listing += 1;
         // (as if its own listing had come to its end: the layout, the order and the marks of the folder follow from there)
         self.apply(self.generation, vec![Msg::Done(Ok(n))], cx);
         self.soft_reload(cx);
@@ -5406,6 +5412,7 @@ impl FolderView {
             Arc::make_mut(&mut self.entries).clear();
             self.picker_links = Default::default();
             self.entries_gen += 1;
+            self.entries_listing += 1;
             self.grouped_at = 0;
             self.photo_aspects.clear();
             self.parents.clear();
@@ -6466,6 +6473,7 @@ impl FolderView {
         }
         self.entries = Arc::new(new_entries);
         self.entries_gen += 1;
+        self.entries_listing += 1;
         self.read_picker_links(cx);
         // A watcher patch or reload updated this folder; drop any cached side-column copy so going back to its parent shows the new list (issue 3818).
         if let Some(dir) = self.location().path().map(Path::to_path_buf) {
@@ -10774,6 +10782,9 @@ impl FolderView {
                     changed = true;
                 }
             }
+        }
+        if changed {
+            self.entries_listing += 1;
         }
         changed
     }
