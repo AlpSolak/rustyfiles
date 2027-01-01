@@ -78,11 +78,7 @@ pub fn diff_lines<S: AsRef<str>>(a: &[S], b: &[S], cancelled: &dyn Fn() -> bool)
 }
 
 fn diff_lines_capped<S: AsRef<str>>(a: &[S], b: &[S], max_edits: usize, cancelled: &dyn Fn() -> bool) -> Option<LineDiff> {
-    // every distinct line gets a number: the search compares numbers, not strings
-    let mut ids: HashMap<&str, u32> = HashMap::new();
-    let a_ids = number(&mut ids, a.iter().map(AsRef::as_ref));
-    let b_ids = number(&mut ids, b.iter().map(AsRef::as_ref));
-    let (edits, coarse) = edit_script(&a_ids, &b_ids, max_edits, cancelled)?;
+    let (edits, coarse) = edit_script(a, b, max_edits, cancelled)?;
     Some(rows_of(&edits, coarse))
 }
 
@@ -98,12 +94,16 @@ fn number<'a>(ids: &mut HashMap<&'a str, u32>, lines: impl Iterator<Item = &'a s
 /// The edit script turning `a` into `b`: the common start and end are taken off first (most
 /// edits touch a few places of a long file), then Myers' greedy search finds the shortest script
 /// for the middle. Past `max_edits` the middle is removed and added as a whole (`true`).
-fn edit_script(a: &[u32], b: &[u32], max_edits: usize, cancelled: &dyn Fn() -> bool) -> Option<(Vec<Edit>, bool)> {
-    let prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
-    let suffix = a[prefix..].iter().rev().zip(b[prefix..].iter().rev()).take_while(|(x, y)| x == y).count();
-    let (ma, mb) = (&a[prefix..a.len() - suffix], &b[prefix..b.len() - suffix]);
+fn edit_script<S: AsRef<str>>(a: &[S], b: &[S], max_edits: usize, cancelled: &dyn Fn() -> bool) -> Option<(Vec<Edit>, bool)> {
+    // Most edits have long unchanged edges. Compare those directly before allocating the
+    // interner; only the differing middle needs numeric line IDs for Myers' search.
+    let prefix = a.iter().zip(b).take_while(|(x, y)| x.as_ref() == y.as_ref()).count();
+    let suffix = a[prefix..].iter().rev().zip(b[prefix..].iter().rev()).take_while(|(x, y)| x.as_ref() == y.as_ref()).count();
+    let mut ids: HashMap<&str, u32> = HashMap::new();
+    let ma = number(&mut ids, a[prefix..a.len() - suffix].iter().map(AsRef::as_ref));
+    let mb = number(&mut ids, b[prefix..b.len() - suffix].iter().map(AsRef::as_ref));
     let mut edits: Vec<Edit> = (0..prefix).map(|i| Edit::Same(i, i)).collect();
-    let (middle, coarse) = match myers(ma, mb, max_edits, cancelled)? {
+    let (middle, coarse) = match myers(&ma, &mb, max_edits, cancelled)? {
         Some(m) => (m, false),
         None => ((0..ma.len()).map(Edit::Removed).chain((0..mb.len()).map(Edit::Added)).collect(), true),
     };
@@ -405,6 +405,22 @@ mod tests {
         assert!(d.is_same());
         assert_eq!(kinds(&d), [RowKind::Same; 3]);
         assert!(diff(&[], &[]).rows.is_empty());
+    }
+
+    #[test]
+    fn long_unchanged_edges_keep_the_original_line_numbers() {
+        let mut a = vec!["same"; 10_001];
+        let mut b = a.clone();
+        a[5_000] = "before";
+        b[5_000] = "after";
+        let d = diff(&a, &b);
+        check(&a, &b, &d);
+        assert_eq!(d.hunks, [5_000]);
+        assert_eq!((d.removed, d.added), (1, 1));
+        assert_eq!(d.rows[5_000], Row { kind: RowKind::Changed, left: Some(5_000), right: Some(5_000) });
+        let d = diff(&a, &a);
+        assert!(d.is_same());
+        assert_eq!(d.rows.len(), a.len());
     }
 
     #[test]
