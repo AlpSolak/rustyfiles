@@ -571,7 +571,7 @@ struct GridCellCtx {
     cut_any: bool,
     /// The selected tile's fill this frame (`theme::selected_item` read once, not per selected tile).
     selected_fill: Hsla,
-    single_click: bool,
+    single_click: crate::settings::ClickPref,
 }
 
 /// The shaded box behind every other line of the List with Settings → "Alternating row colors", as high as the tiles of the line.
