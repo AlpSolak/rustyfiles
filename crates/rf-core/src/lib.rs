@@ -41,13 +41,18 @@ pub use entry::{Entry, EntryKind, attrs};
 pub use history::{History, Location};
 pub use sort::{SortDir, SortKey, SortSpec, SortThen};
 
-/// Renames an unreadable settings/data file to `<name>.bozuk-<unix secs>` so a later save
+/// Renames an unreadable settings/data file to `<name>.bozuk-<unix ms>` so a later save
 /// cannot silently destroy what the user had (they can fix and restore it). Best effort.
 pub fn backup_corrupt(path: &std::path::Path) {
+    let _ = std::fs::rename(path, corrupt_backup_path(path));
+}
+
+/// A settings save keeps the same name for the backup when it copies the file before replacing it.
+pub fn corrupt_backup_path(path: &std::path::Path) -> std::path::PathBuf {
     let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
     let mut name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
     name.push(format!(".bozuk-{ms}"));
-    let _ = std::fs::rename(path, path.with_file_name(name));
+    path.with_file_name(name)
 }
 
 /// Reads a small config file, retrying briefly on transient errors (antivirus / sync tools
