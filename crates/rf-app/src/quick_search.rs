@@ -781,19 +781,6 @@ fn best_key(weights: &HashMap<String, f64>) -> Option<&String> {
     weights.iter().filter(|(_, w)| **w >= BEST_MIN).max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal).then_with(|| b.0.cmp(a.0))).map(|(k, _)| k)
 }
 
-/// What the picks say for a query as typed (read from the store).
-fn weights_for(query: &str) -> HashMap<String, f64> {
-    let q = pick_query(query);
-    with_store(|u| pick_weights(&u.picks, &q, now_secs()))
-}
-
-/// Whether the item the picks speak for most, for this query, is a file or a folder: the dock's search gets its files a moment after
-/// the rest, and Enter in that moment must wait for them (the first row is about to change).
-#[cfg(windows)]
-pub(crate) fn best_is_a_file(query: &str) -> bool {
-    best_key(&weights_for(query)).is_some_and(|k| k.starts_with("path:"))
-}
-
 /// Keeps the choice of `target` for the typed `query` (not a web search, not without a query). The use count is another matter
 /// ([`remember`]).
 pub(crate) fn remember_pick(query: &str, target: &Target) {
@@ -1206,7 +1193,8 @@ fn search(query: &str, engine: WebSearch, with_bookmarks: bool, index_on: bool, 
     }
     let near = near_paths(query);
     if !near.is_empty() {
-        let items = near.into_iter().chain(search_local(query, engine, false)).collect();
+        let ranking = Ranking::for_query(query);
+        let items = near.into_iter().chain(search_local_with(query, engine, false, &[], &ranking)).collect();
         return Found { items, index_building: false, index_off: false };
     }
     if fold(query.trim()).is_empty() {
@@ -1217,18 +1205,20 @@ fn search(query: &str, engine: WebSearch, with_bookmarks: bool, index_on: bool, 
     if commands.alone {
         return Found { items: commands.rows, index_building: false, index_off: false };
     }
-    let mut local = search_local(query, engine, with_bookmarks);
-    let mut files = search_files(query, index_on);
+    // one ranking for the whole query: the local rows, the files, the near apps and the merge all lift by the same snapshot
+    let ranking = Ranking::for_query(query);
+    let mut local = search_local_with(query, engine, with_bookmarks, &[], &ranking);
+    let mut files = search_files_ranked(query, index_on, &ranking);
     let answer = crate::calc::answer(query);
     // the apps stand above the files: one that is only nearly what was typed comes when nothing at all is exactly it
     if !files.exact && answer.is_none() && local.iter().all(|i| i.section == Section::Web) {
-        local.splice(0..0, near_apps(query, files.near));
+        local.splice(0..0, near_apps(query, files.near, &ranking));
     }
     // the "*" of a multiplication is not a wildcard: what the index matched with it is noise
     if answer.is_some() && query.contains('*') {
         files.items.clear();
     }
-    let mut items = commands::with(commands, merge(query, local, files.items));
+    let mut items = commands::with(commands, merge_with(ranking.weights(), local, files.items));
     if let Some(result) = answer {
         items.insert(0, calc_item(result));
     }
@@ -1318,23 +1308,23 @@ fn app_items(listed: &[rf_win::apps::App], pinned: &[rf_win::apps::App], q: &str
 /// The sources that need no file index and answer at once: installed apps, bookmarks (when asked for) and the web search, in that
 /// order. The dock's search shows these on every keystroke and the files when they arrive. `query` must not be blank.
 pub(crate) fn search_local(query: &str, engine: WebSearch, with_bookmarks: bool) -> Vec<Item> {
-    search_local_with(query, engine, with_bookmarks, &[])
+    search_local_with(query, engine, with_bookmarks, &[], &Ranking::for_query(query))
 }
 
 /// What Start's search shows before the files come: the place a typed path names (`C:\Tools`, `%appdata%`), as HyperSearch has it, or
 /// [`search_local_with`]. WHY: the path was looked up by HyperSearch alone, and Start offered to search the web for `%appdata%`
 /// (Discord, 2026-12-30).
-pub(crate) fn search_start(query: &str, engine: WebSearch, with_bookmarks: bool, pinned: &[rf_win::apps::App]) -> Vec<Item> {
+pub(crate) fn search_start(query: &str, engine: WebSearch, with_bookmarks: bool, pinned: &[rf_win::apps::App], ranking: &Ranking) -> Vec<Item> {
     if let Some(item) = direct_file_path(query) {
         return vec![item];
     }
-    near_paths(query).into_iter().chain(search_local_with(query, engine, with_bookmarks, pinned)).collect()
+    near_paths(query).into_iter().chain(search_local_with(query, engine, with_bookmarks, pinned, ranking)).collect()
 }
 
 /// [`search_local`] with the shortcuts pinned to Start among the apps.
-pub(crate) fn search_local_with(query: &str, engine: WebSearch, with_bookmarks: bool, pinned: &[rf_win::apps::App]) -> Vec<Item> {
+pub(crate) fn search_local_with(query: &str, engine: WebSearch, with_bookmarks: bool, pinned: &[rf_win::apps::App], ranking: &Ranking) -> Vec<Item> {
     let q = fold(query.trim());
-    let (_, lift) = lifts(query);
+    let lift = |t: &Target| ranking.lift(t);
     let mut items = Vec::new();
     // apps: by their display name, and by the file name of their program (`cmd` finds "Komut İstemi"; see `run_names.rs`). A match on
     // the program's name ranks a little below the same kind of match on the display name.
@@ -1426,9 +1416,14 @@ pub(crate) fn set_file_search_options(include_hidden: bool, result_limit: usize,
 }
 
 pub(crate) fn search_files(query: &str, index_on: bool) -> FilesFound {
+    search_files_ranked(query, index_on, &Ranking::for_query(query))
+}
+
+/// [`search_files`] lifting by a ranking the caller already made for this query.
+fn search_files_ranked(query: &str, index_on: bool, ranking: &Ranking) -> FilesFound {
     let limit = FILE_RESULT_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
     let q = fold(query.trim());
-    let (used, lift) = lifts(query);
+    let lift = |t: &Target| ranking.lift(t);
     let mut index_building = false;
     let status = rf_win::indexer::status();
     // on in Settings but not started yet (it starts a few seconds after rustyfiles): coming
@@ -1470,7 +1465,7 @@ pub(crate) fn search_files(query: &str, index_on: bool) -> FilesFound {
             }
         }
     }
-    for path in matching_history(&used, query) {
+    for path in matching_history(&ranking.used, query) {
         if path.exists() {
             add(path.clone(), &mut hits);
         }
@@ -1521,9 +1516,9 @@ fn app_comes(app: i32, file: Option<i32>) -> bool {
 }
 
 /// The apps whose names are nearly `query`, best first; `file`: how near the nearest file is.
-fn near_apps(query: &str, file: Option<i32>) -> Vec<Item> {
+fn near_apps(query: &str, file: Option<i32>, ranking: &Ranking) -> Vec<Item> {
     let Some(near) = near_query(query, typos_wanted()) else { return Vec::new() };
-    let (_, lift) = lifts(query);
+    let lift = |t: &Target| ranking.lift(t);
     let mut a: Vec<Item> = apps()
         .iter()
         .filter_map(|app| {
@@ -1559,25 +1554,45 @@ fn matching_history<'a>(used: &'a HashMap<String, Use>, query: &str) -> impl Ite
     })
 }
 
-/// What was opened before (for the candidates it adds) and what use lifts an item by for this query: how often it is opened
-/// ([`boost`]) and whether it was chosen for these letters ([`pick_points`]).
-fn lifts(query: &str) -> (HashMap<String, Use>, impl Fn(&Target) -> i32) {
-    let q = pick_query(query);
-    let (used, weights) = with_store(|u| (u.map.clone(), pick_weights(&u.picks, &q, now_secs())));
-    let counts = used.clone();
-    (used, move |t: &Target| {
-        let key = t.key();
-        counts.get(&key).map_or(0, boost) + weights.get(&key).map_or(0, |w| pick_points(*w))
-    })
+/// What lifts an item for one query, made once and shared by every source that answers it: what was opened before (for the
+/// candidates it adds), how often it is opened ([`boost`]) and whether it was chosen for these letters ([`pick_points`], the
+/// weights [`merge_with`] puts the best match first by). Made fresh for every query, never kept for the next one: making it is
+/// what reads the store again when the other rustyfiles process has written it since ([`with_store`]), so a choice made in the
+/// dock's Start counts in the main app's search at the next keystroke. The maps sit behind an `Arc` so the dock can hand the one
+/// ranking it made for a keystroke to its worker thread and to every rebuild of the rows without copying them again.
+#[derive(Clone, Default)]
+pub(crate) struct Ranking {
+    used: Arc<HashMap<String, Use>>,
+    weights: Arc<HashMap<String, f64>>,
 }
 
-/// Puts the sources' answers in the order shown: the best match for the typed `query` first if the picks know one, then by section
-/// (apps, settings, files, bookmarks, web), each section keeping its own ranking.
-pub(crate) fn merge(query: &str, local: Vec<Item>, files: Vec<Item>) -> Vec<Item> {
-    merge_with(&weights_for(query), local, files)
+impl Ranking {
+    /// The ranking for a query as typed, from the store as it stands now.
+    pub(crate) fn for_query(query: &str) -> Ranking {
+        let q = pick_query(query);
+        with_store(|u| Ranking { used: Arc::new(u.map.clone()), weights: Arc::new(pick_weights(&u.picks, &q, now_secs())) })
+    }
+
+    /// What use and the picks lift `target` by for this query.
+    fn lift(&self, target: &Target) -> i32 {
+        let key = target.key();
+        self.used.get(&key).map_or(0, boost) + self.weights.get(&key).map_or(0, |w| pick_points(*w))
+    }
+
+    /// What the picks say for this query ([`pick_weights`]), for [`merge_with`].
+    pub(crate) fn weights(&self) -> &HashMap<String, f64> {
+        &self.weights
+    }
+
+    /// Whether the item the picks speak for most, for this query, is a file or a folder: the dock's search gets its files a moment
+    /// after the rest, and Enter in that moment must wait for them (the first row is about to change).
+    #[cfg(windows)]
+    pub(crate) fn best_is_a_file(&self) -> bool {
+        best_key(&self.weights).is_some_and(|k| k.starts_with("path:"))
+    }
 }
 
-/// [`merge`] for weights that are known ([`pick_weights`]). The item the picks speak for most (from [`BEST_MIN`] on; never the web
+/// Puts the sources' answers in the order shown, by the weights of the query's [`Ranking`]. The item the picks speak for most (from [`BEST_MIN`] on; never the web
 /// search) leaves its section and becomes the first row, under "En iyi eşleşme".
 pub(crate) fn merge_with(weights: &HashMap<String, f64>, local: Vec<Item>, files: Vec<Item>) -> Vec<Item> {
     let mut all = local;
@@ -3348,7 +3363,7 @@ mod tests {
     /// Start had only the web search for a path (Discord, 2026-12-30).
     #[test]
     fn start_opens_a_typed_path_too() {
-        let start = |q: &str| super::search_start(q, crate::settings::WebSearch::Google, false, &[]);
+        let start = |q: &str| super::search_start(q, crate::settings::WebSearch::Google, false, &[], &super::Ranking::for_query(q));
         let root = std::path::PathBuf::from(std::env::var("SystemRoot").unwrap());
         let found = start("%systemroot%");
         assert_eq!(found.len(), 1);
