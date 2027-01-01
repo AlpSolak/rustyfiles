@@ -650,13 +650,13 @@ impl ImageCache {
         made
     }
 
-    /// Drops least recently used thumbnails until under budget (cheap check; the sort only
+    /// Drops least recently used thumbnails until under budget (cheap check; the plan only
     /// runs when over budget, and then frees a batch down to 90 % to avoid doing it per frame).
     fn evict_over_budget(&mut self) {
         if self.thumb_cost > self.budget {
             // (which ones go is `rf_core::thumbcache::eviction_victims`, tested on its own)
             let items: Vec<(u64, u64, usize)> = self.thumb_use.iter().map(|(k, (t, b))| (*k, *t, *b)).collect();
-            for key in rf_core::thumbcache::eviction_victims(&items, self.thumb_cost, self.budget) {
+            for key in rf_core::thumbcache::eviction_victims(items, self.thumb_cost, self.budget) {
                 if let Some((_, bytes)) = self.thumb_use.remove(&key) {
                     self.thumb_cost -= cost(bytes).min(self.thumb_cost);
                 }
