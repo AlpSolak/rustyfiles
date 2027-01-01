@@ -168,12 +168,19 @@ pub(super) fn gap_for(fps: f64) -> Duration {
 pub(super) struct Cost {
     last: [Duration; 3],
     at: usize,
+    fresh: bool,
 }
 
 impl Cost {
     pub(super) fn note(&mut self, took: Duration) {
         self.last[self.at] = took;
         self.at = (self.at + 1) % self.last.len();
+        self.fresh = true;
+    }
+
+    /// Whether a backdrop was noted since this was last asked.
+    pub(super) fn take_fresh(&mut self) -> bool {
+        std::mem::take(&mut self.fresh)
     }
 
     /// The shortest of the last three: one slow backdrop (a new texture, a card that woke up) is not a slow card. Zero until there are three.
@@ -195,6 +202,45 @@ pub(super) const COST_GAP_MAX: Duration = Duration::from_secs(1);
 pub(super) fn cost_gap(care: Care, load: Duration) -> Duration {
     let rests = if care == Care::Front { 3 } else { 9 };
     (load * rests).min(COST_GAP_MAX)
+}
+
+/// A backdrop of every window that takes this long together is more than the card can give beside the rest of the screen: whatever the
+/// rates, each of them holds the card up long enough to be seen.
+const TOO_SLOW: Duration = Duration::from_millis(50);
+/// It has to go on for this long, over at least `TOO_SLOW_DRAWS` measured backdrops, and a pause longer than `TOO_SLOW_PAUSE` between
+/// two of them starts the count again (a still screen is not measured, so it says nothing).
+const TOO_SLOW_FOR: Duration = Duration::from_secs(10);
+const TOO_SLOW_DRAWS: u32 = 8;
+const TOO_SLOW_PAUSE: Duration = Duration::from_secs(4);
+
+/// `RUSTYFILES_GLASS_FAKE_LOAD=60`: every backdrop counts as one that took this many ms, to see on a quick card what a slow one brings.
+pub(super) fn fake_load() -> Option<Duration> {
+    static MS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    MS.get_or_init(|| std::env::var("RUSTYFILES_GLASS_FAKE_LOAD").ok()?.trim().parse().ok()).map(Duration::from_millis)
+}
+
+/// Notices that the glass is too much for the card, see [`Strain::note`].
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Strain {
+    /// When the slow backdrops began, the last of them, and how many there were.
+    run: Option<(Instant, Instant, u32)>,
+}
+
+impl Strain {
+    /// A backdrop was measured and `load` is what one of every window takes now. True once for each run of slow ones that is long enough.
+    pub(super) fn note(&mut self, load: Duration, now: Instant) -> bool {
+        if load < TOO_SLOW {
+            self.run = None;
+            return false;
+        }
+        let (since, count) = match self.run {
+            Some((since, last, count)) if now.saturating_duration_since(last) <= TOO_SLOW_PAUSE => (since, count + 1),
+            _ => (now, 1),
+        };
+        let over = count >= TOO_SLOW_DRAWS && now.saturating_duration_since(since) >= TOO_SLOW_FOR;
+        self.run = (!over).then_some((since, now, count));
+        over
+    }
 }
 
 /// Whether a window of `hwnd` (as its root owner `own_root`) is in front when the foreground window has the root owner `fg_root`. The
@@ -235,6 +281,36 @@ mod cost_tests {
         assert_eq!(cost_gap(Care::Front, ms(20)), ms(60));
         assert_eq!(cost_gap(Care::Behind, ms(20)), ms(180));
         assert_eq!(cost_gap(Care::Behind, ms(900)), COST_GAP_MAX);
+    }
+
+    /// Backdrops every `every` ms that take `load` ms, for `secs` seconds: when the card was called too slow, in ms.
+    fn strained(s: &mut Strain, from: Instant, every: u64, load: u64, secs: u64) -> Vec<u64> {
+        (0..secs * 1000 / every).map(|i| i * every).filter(|&t| s.note(ms(load), from + ms(t))).collect()
+    }
+
+    #[test]
+    fn a_card_that_stays_slow_is_called_too_slow_once_a_run() {
+        let t = Instant::now();
+        assert_eq!(strained(&mut Strain::default(), t, 500, 60, 15), [10_000]);
+        assert!(strained(&mut Strain::default(), t, 500, 49, 60).is_empty(), "slow, but it keeps up");
+        assert!(strained(&mut Strain::default(), t, 500, 400, 9).is_empty(), "a busy moment");
+        assert!(strained(&mut Strain::default(), t, 5_000, 400, 120).is_empty(), "a screen that hardly changes says nothing");
+    }
+
+    #[test]
+    fn one_quick_backdrop_starts_the_count_again() {
+        let (mut s, t) = (Strain::default(), Instant::now());
+        assert!(strained(&mut s, t, 500, 60, 9).is_empty());
+        assert!(!s.note(ms(3), t + ms(9_200)));
+        assert!(strained(&mut s, t + ms(9_500), 500, 60, 9).is_empty());
+    }
+
+    #[test]
+    fn a_backdrop_is_fresh_until_it_was_looked_at() {
+        let mut c = Cost::default();
+        assert!(!c.take_fresh());
+        c.note(ms(1));
+        assert!(c.take_fresh() && !c.take_fresh());
     }
 }
 

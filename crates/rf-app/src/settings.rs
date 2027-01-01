@@ -156,11 +156,9 @@ impl SettingsExt for Settings {
             gpui_platform_windows::hybrid::set_mode(renderer_mode(self.renderer, crate::background::DOCK_PROCESS.load(Ordering::Relaxed)));
         }
         // HyperGlass is the graphics card's: with the CPU renderer chosen the Glass backdrop shows as Acrylic (`rf_settings::glass_gpu`)
-        let cpu = match env_renderer_pref() {
-            Some(p) => p == RendererPref::Cpu,
-            None => self.renderer == RendererPref::Cpu,
-        };
-        set_glass_cpu_renderer(cpu);
+        let renderer = env_renderer_pref().unwrap_or(self.renderer);
+        set_glass_cpu_renderer(renderer == RendererPref::Cpu);
+        set_glass_card_chosen(renderer == RendererPref::Gpu);
     }
 
     fn apply_text_size(&self) {

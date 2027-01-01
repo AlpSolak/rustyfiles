@@ -577,6 +577,8 @@ pub struct Host {
     tone_watch: Option<Task<()>>,
     /// True while an active incoming remote-desktop host session forces the Dock off capture-excluded HyperGlass (#1046).
     remote_plain: bool,
+    /// True while the graphics card does not keep up with HyperGlass (`glass::watch_slow_card`): the Dock has its solid fill meanwhile.
+    slow_plain: bool,
     /// Polls for incoming remote-desktop host sessions; runs only while the Dock uses HyperGlass.
     remote_watch: Option<Task<()>>,
 }
@@ -585,7 +587,7 @@ impl Global for Host {}
 
 impl Host {
     fn effective_plain(&self) -> bool {
-        self.prefs.effective_plain() || self.remote_plain
+        self.prefs.effective_plain() || self.remote_plain || self.slow_plain
     }
 
     fn dock(&self, mon: MonId) -> Option<&Dock> {
@@ -829,7 +831,7 @@ pub fn unified_solid(cx: &App) -> bool {
 
 /// True while an active incoming remote-desktop session is temporarily forcing the Dock onto its solid fill.
 pub(super) fn is_remote_plain(cx: &App) -> bool {
-    cx.try_global::<Host>().is_some_and(|h| h.remote_plain)
+    cx.try_global::<Host>().is_some_and(|h| h.remote_plain || h.slow_plain)
 }
 
 /// [`visible_glass_rect`] for the dock on this monitor.
@@ -1823,7 +1825,7 @@ pub(super) fn backdrop_inputs(cx: &App) -> Option<Vec<super::band_backdrop::MonI
         match host.prefs.maximized_backdrop {
             crate::settings::DockMaximizedBackdrop::Off => return None,
             // (a followed theme without glass, or a remote session where glass would vanish from capture: the bar is solid too)
-            _ if host.prefs.theme_solid || host.remote_plain => rf_win::dock::band_backdrop::Style::Solid,
+            _ if host.prefs.theme_solid || host.remote_plain || host.slow_plain => rf_win::dock::band_backdrop::Style::Solid,
             crate::settings::DockMaximizedBackdrop::MergeBar => rf_win::dock::band_backdrop::Style::MergeBar,
             crate::settings::DockMaximizedBackdrop::Blur => rf_win::dock::band_backdrop::Style::Blur,
             crate::settings::DockMaximizedBackdrop::Solid => rf_win::dock::band_backdrop::Style::Solid,
@@ -3446,6 +3448,21 @@ fn sync_remote_watch(cx: &mut App) {
     }
 }
 
+/// The graphics card stopped keeping up with HyperGlass, or the glass is to be tried again: the islands follow.
+pub(super) fn sync_slow_card(cx: &mut App) {
+    let slow = crate::settings::glass_card_slow();
+    let Some(h) = host_mut(cx) else { return };
+    if std::mem::replace(&mut h.slow_plain, slow) == slow {
+        return;
+    }
+    sync_plain(cx);
+    sync_remote_watch(cx);
+    super::band_backdrop::on_settings(cx);
+    if cx.try_global::<Host>().is_some_and(|h| h.prefs.unified) {
+        request_layout(cx);
+    }
+}
+
 /// Turns every island's glass off (plain) or back on; the windows paint again afterwards.
 fn set_plain(cx: &mut App, on: bool) {
     let Some(host) = cx.try_global::<Host>() else { return };
@@ -3746,6 +3763,8 @@ fn apply_reloaded(fresh: Option<Settings>, stamp: Option<SystemTime>, cx: &mut A
     // (read by every island's next look at its backdrop)
     super::backdrop::set_adaptive(cx.global::<Settings>().dock_adaptive_tone);
     sync_tone_watch(cx);
+    // (the graphics card was chosen as the renderer: the glass does not rest any more)
+    sync_slow_card(cx);
     sync_remote_watch(cx);
     // the published calendar's events follow its address (fetched again only when it changed)
     super::cal_feed::sync(&cx.global::<Settings>().dock_calendar_url);
@@ -4268,6 +4287,7 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
         wake_gen: 0,
         tone_watch: None,
         remote_plain: false,
+        slow_plain: crate::settings::glass_card_slow(),
         remote_watch: None,
     };
     // the first styling, placing, region and glass, from the message loop (the windows exist now but are still being set up). Each glass

@@ -2364,6 +2364,8 @@ pub fn main() {
         rf_core::sort::set_char_collator(rf_win::collate::compare_chars);
         configure_text_encoding();
         settings::apply_window_theme(cx);
+        #[cfg(windows)]
+        glass::watch_slow_card(cx);
         settings::prewarm_icon_pack(cx);
         cx.set_global(tags::load());
         cx.set_global(stopped_drives::StoppedDrives::default());

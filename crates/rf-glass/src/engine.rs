@@ -1197,6 +1197,8 @@ struct Engine {
     look_again: Instant,
     wins: BTreeMap<isize, Win>,
     mons: BTreeMap<isize, Monitor>,
+    /// Notices a card that the glass is too much for (`super::on_too_slow`).
+    strain: rest::Strain,
     stats_on: bool,
     last_device_check: Instant,
     /// The last time anything happened that the glass has to follow.
@@ -1318,6 +1320,7 @@ impl Engine {
             look_again: Instant::now(),
             wins: BTreeMap::new(),
             mons: BTreeMap::new(),
+            strain: rest::Strain::default(),
             stats_on: false,
             last_device_check: Instant::now(),
             last_activity: Instant::now(),
@@ -2501,8 +2504,14 @@ impl Engine {
             self.prune_unused_gfx();
         }
         let load = if rest::rules_on() { self.wins.values().filter(|w| w.active()).map(|w| w.cost.now()).sum() } else { Duration::ZERO };
+        let load = rest::fake_load().unwrap_or(load);
+        let mut measured = false;
         for w in self.wins.values_mut() {
             w.load = load;
+            measured |= w.cost.take_fresh();
+        }
+        if measured && self.strain.note(load, Instant::now()) {
+            super::tell_too_slow(load);
         }
     }
 
