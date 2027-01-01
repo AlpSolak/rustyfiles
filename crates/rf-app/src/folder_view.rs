@@ -7381,9 +7381,11 @@ impl FolderView {
 
     fn apply_folder_layout_inner(&mut self, cx: &mut Context<Self>) {
         self.pending_layout_properties = None;
-        let s = cx.global::<crate::settings::Settings>().clone();
+        // only the one flag is read up front: Settings is borrowed again below, after the
+        // layouts lookups that need `cx`, instead of cloned whole on every navigation
+        let sync_layout = cx.global::<crate::settings::Settings>().sync_layout;
         let here = own_layout_key(self.location());
-        let pinned_layout = if s.sync_layout {
+        let pinned_layout = if sync_layout {
             here.as_deref().and_then(|p| crate::layouts::pinned(p, cx))
         } else {
             None
@@ -7392,21 +7394,21 @@ impl FolderView {
         // the columns of the nearest folder default above this one that hands columns down
         // (issue 3590): a folder's own remembered columns above cover only that folder, and a
         // default without columns of its own leaves these as they were
-        self.own_cols = (!s.sync_layout || pinned_layout.is_some())
+        self.own_cols = (!sync_layout || pinned_layout.is_some())
             .then_some(here)
             .flatten()
             .and_then(|p| match crate::layouts::columns(&p, cx) {
                 Some(c) => Some(c),
                 // (a folder kept apart from the shared layout has the columns it was given, or those of Settings)
-                None if s.sync_layout => None,
+                None if sync_layout => None,
                 None => crate::layouts::covering_default_columns(&p, cx),
             })
             .map(|mut c| {
-                c.follow_settings(&s.columns);
+                c.follow_settings(&cx.global::<crate::settings::Settings>().columns);
                 c
             });
         let first = !std::mem::replace(&mut self.layout_seeded, true);
-        if s.sync_layout {
+        if sync_layout {
             if let Some(l) = pinned_layout {
                 self.using_pinned_layout = true;
                 self.apply_layout_values(l, false, cx);
@@ -7415,7 +7417,8 @@ impl FolderView {
             let leaving_pinned = std::mem::replace(&mut self.using_pinned_layout, false);
             // the tab keeps its own from folder to folder; a new tab (and every tab at a start) begins with the shared one
             if first || leaving_pinned {
-                let l = crate::layouts::get(std::path::Path::new(SHARED_LAYOUT), cx).unwrap_or_else(|| default_shared_layout(&s));
+                let l = crate::layouts::get(std::path::Path::new(SHARED_LAYOUT), cx)
+                    .unwrap_or_else(|| default_shared_layout(cx.global::<crate::settings::Settings>()));
                 self.apply_layout_values(l, false, cx);
             } else {
                 self.pending_layout_properties = Some((self.props.stored_sort().map(|(name, _)| name), self.props.stored_group()));
@@ -7437,21 +7440,20 @@ impl FolderView {
             return;
         }
         let Some(p) = own_layout_key(self.location()) else { return };
-        let (l, adaptive) = folder_layout_for(&p, &s, cx);
+        let (l, adaptive) = folder_layout_for(&p, cx);
         self.apply_layout_values(l, adaptive, cx);
     }
 
     /// The order a side column of the Columns view is listed in: the one its folder gets when it is opened (its own remembered
     /// layout, or the adaptive one), or the tab's when one layout is used for every folder.
     fn column_sort(&self, dir: &Path, cx: &mut App) -> SortSpec {
-        let s = cx.global::<crate::settings::Settings>().clone();
-        if s.sync_layout {
+        if cx.global::<crate::settings::Settings>().sync_layout {
             if let Some(l) = crate::layouts::pinned(dir, cx) {
                 return SortSpec { key: l.sort, dir: if l.desc { SortDir::Desc } else { SortDir::Asc }, dirs_first: l.dirs_first, files_first: l.files_first };
             }
             return self.sort;
         }
-        let (l, _) = folder_layout_for(dir, &s, cx);
+        let (l, _) = folder_layout_for(dir, cx);
         SortSpec { key: l.sort, dir: if l.desc { SortDir::Desc } else { SortDir::Asc }, dirs_first: l.dirs_first, files_first: l.files_first }
     }
 
@@ -7506,7 +7508,9 @@ enum KnownKind {
 /// Pictures and Videos (and folders inside them), or Downloads itself.
 /// The layout a folder opens with when every folder keeps its own: the one remembered for it, the adaptive one (Pictures and
 /// Videos as a grid, Downloads newest first in date groups), else the defaults of Settings. True: adaptive, decided once listed.
-fn folder_layout_for(p: &Path, s: &crate::settings::Settings, cx: &mut App) -> (crate::layouts::FolderLayout, bool) {
+fn folder_layout_for(p: &Path, cx: &mut App) -> (crate::layouts::FolderLayout, bool) {
+    // the layouts lookups need `cx` mutably, so they run first; Settings is borrowed only
+    // for the fallback, which is why no caller has to clone it whole to get here
     match crate::layouts::get(p, cx) {
             Some(l) => (l, false),
             // the nearest folder above this one that hands a default down (issue 3590): a folder's
@@ -7514,7 +7518,7 @@ fn folder_layout_for(p: &Path, s: &crate::settings::Settings, cx: &mut App) -> (
             // is none, and it stands ahead of the Settings default and the adaptive choice
             None => match crate::layouts::covering_default(p, cx) {
                 Some((_, d)) => (d.layout, false),
-                None => folder_layout_from_settings(p, s),
+                None => folder_layout_from_settings(p, cx.global::<crate::settings::Settings>()),
             },
         }
 }
