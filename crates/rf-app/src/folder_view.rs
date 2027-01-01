@@ -941,6 +941,117 @@ struct Marquee {
     /// Ctrl was held: the items under the box flip against `base` instead of joining it, so a box over selected items takes them
     /// off, as in Explorer (issue 4633).
     toggle: bool,
+    /// The items under the box at the last update, and what that update was made from: a move that touches the same rows and
+    /// columns (`key`, under the same listing and layout, `stamp`, with nothing else having touched the selection since, `sel_gen`)
+    /// leaves the selection alone instead of building the box's set and its union with `base` again on every mouse move, and a
+    /// move to a neighbouring box only takes the rows and columns that entered or left it on or off the selection.
+    band: HashSet<u32>,
+    key: Option<BandKey>,
+    stamp: Option<BandStamp>,
+    sel_gen: u64,
+}
+
+impl Marquee {
+    fn new(start: Point<Pixels>, base: HashSet<u32>, toggle: bool) -> Self {
+        Self { start, cur: start, base, toggle, band: HashSet::new(), key: None, stamp: None, sel_gen: 0 }
+    }
+}
+
+/// How a selection box's rows and columns name items, per view (grouped Details and the grouped Grid included).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BandKind {
+    Details { grouped: bool },
+    Columns,
+    Grid { cols: usize },
+    /// The List filled column by column: the item at (row, column) is `visible[column * rows + row]`.
+    List { rows: usize },
+    GroupedGrid,
+}
+
+/// The items a selection box touches, named without listing them: the row and column ranges it covers. `Exact` is for the two
+/// layouts where the box's exact edges decide (Details kept to the name, Photos), so only the very same box is the same key.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BandKey {
+    Empty,
+    Rect { kind: BandKind, r0: usize, r1: usize, c0: usize, c1: usize },
+    Exact { photos: bool, grouped: bool, r0: usize, r1: usize, x0: u32, x1: u32, y0: u32, y1: u32 },
+}
+
+/// What a `BandKey` was read from: the listing, the view and the layout. Anything here changing makes the box's items be read
+/// afresh in full, as they were on every move before.
+type BandStamp = (u64, u64, usize, usize, u8, u8, usize, usize, u32, bool, u32);
+
+/// The parts of the inclusive range `a` that lie outside the inclusive range `b`.
+fn interval_diff(a: (usize, usize), b: (usize, usize)) -> Vec<(usize, usize)> {
+    if a.1 < b.0 || b.1 < a.0 {
+        return vec![a];
+    }
+    let mut out = Vec::new();
+    if a.0 < b.0 {
+        out.push((a.0, b.0 - 1));
+    }
+    if b.1 < a.1 {
+        out.push((b.1 + 1, a.1));
+    }
+    out
+}
+
+/// The strips of one box `(r0, r1, c0, c1)` that lie outside another: the rows that left, over the old columns, and the columns
+/// that left over the rows both boxes share.
+fn rect_diff(a: (usize, usize, usize, usize), b: (usize, usize, usize, usize)) -> Vec<(usize, usize, usize, usize)> {
+    let mut out: Vec<_> = interval_diff((a.0, a.1), (b.0, b.1)).into_iter().map(|(r0, r1)| (r0, r1, a.2, a.3)).collect();
+    let (r0, r1) = (a.0.max(b.0), a.1.min(b.1));
+    if r0 <= r1 {
+        out.extend(interval_diff((a.2, a.3), (b.2, b.3)).into_iter().map(|(c0, c1)| (r0, r1, c0, c1)));
+    }
+    out
+}
+
+/// An item came under the box: it joins the selection, or with Ctrl flips against `base`. Gives back whether the selection
+/// changed. An item already under the box (a layout naming it twice) changes nothing.
+fn band_enter(selected: &mut HashSet<u32>, band: &mut HashSet<u32>, toggle: bool, ei: u32) -> bool {
+    if !band.insert(ei) {
+        return false;
+    }
+    if toggle {
+        if !selected.remove(&ei) {
+            selected.insert(ei);
+        }
+        true
+    } else {
+        selected.insert(ei)
+    }
+}
+
+/// An item left the box: the other way round from [`band_enter`], and without Ctrl an item of `base` stays selected.
+fn band_leave(selected: &mut HashSet<u32>, band: &mut HashSet<u32>, base: &HashSet<u32>, toggle: bool, ei: u32) -> bool {
+    if !band.remove(&ei) {
+        return false;
+    }
+    if toggle {
+        if !selected.remove(&ei) {
+            selected.insert(ei);
+        }
+        true
+    } else if base.contains(&ei) {
+        false
+    } else {
+        selected.remove(&ei)
+    }
+}
+
+/// A selection that is exactly the range from `anchor` to `cursor`, and the state it was made in: a Shift step from there only
+/// has to take the items between the old and the new cursor on or off, instead of clearing and reinserting the whole range.
+/// Anything else touching the selection bumps `selection_gen` and the next step is made in full again.
+#[derive(Clone, Copy)]
+struct RangeSel {
+    anchor: usize,
+    /// The far end of the range as it was asked for, before the end of the list cut it short.
+    to: usize,
+    sel_gen: u64,
+    view_gen: u64,
+    entries_gen: u64,
+    visible: usize,
 }
 
 /// The columns of a Grid row that a selection box from `x0` to `x1` touches (first, last), `None` when it is beside them. `width`: of the
@@ -995,7 +1106,7 @@ mod marquee_ctrl_tests {
         assert!(super::stripe_tops(0., 0., 230., false).is_empty(), "not laid out yet");
     }
 
-    use super::{marquee_pitch, marquee_selection, tail_lines};
+    use super::{band_enter, band_leave, marquee_pitch, marquee_selection, rect_diff, tail_lines};
     use std::collections::HashSet;
 
     #[test]
@@ -1031,6 +1142,82 @@ mod marquee_ctrl_tests {
         assert_eq!(marquee_selection(&base, band.clone(), true), [1, 2, 5].into());
         assert_eq!(marquee_selection(&base, band, false), [1, 2, 3, 4, 5].into(), "without Ctrl the box adds");
         assert_eq!(marquee_selection(&base, HashSet::new(), true), base, "a box over nothing changes nothing");
+    }
+
+    #[test]
+    fn a_box_moved_by_rows_and_columns_selects_what_rebuilding_it_would() {
+        // a grid of 10 columns over 200 items, the box walked about: grown, shrunk, shifted, taken off the items and put back
+        // somewhere else entirely. After every move the delta-applied selection is the one the full band, unioned or flipped
+        // against the base, gives, and the band tracked is the band itself.
+        let at = |r: usize, c: usize| (r * 10 + c) as u32;
+        let full = |rect: Option<(usize, usize, usize, usize)>| -> HashSet<u32> {
+            let mut band = HashSet::new();
+            if let Some((r0, r1, c0, c1)) = rect {
+                for r in r0..=r1 {
+                    for c in c0..=c1 {
+                        band.insert(at(r, c));
+                    }
+                }
+            }
+            band
+        };
+        let walk = [
+            Some((2, 5, 1, 4)),
+            Some((2, 6, 1, 4)),
+            Some((1, 6, 0, 6)),
+            Some((3, 4, 2, 3)),
+            Some((3, 4, 5, 8)),
+            Some((0, 19, 0, 9)),
+            Some((19, 19, 9, 9)),
+            None,
+            Some((7, 7, 0, 0)),
+            None,
+            None,
+        ];
+        for toggle in [false, true] {
+            for base in [HashSet::new(), [0, 21, 22, 55, 199].into(), (0..200).collect()] {
+                let mut band = HashSet::new();
+                let mut selected = marquee_selection(&base, HashSet::new(), toggle);
+                let mut was = None;
+                for now in walk {
+                    let mut changed = false;
+                    if let Some(w) = was {
+                        for (r0, r1, c0, c1) in now.map_or_else(|| vec![w], |n| rect_diff(w, n)) {
+                            for r in r0..=r1 {
+                                for c in c0..=c1 {
+                                    changed |= band_leave(&mut selected, &mut band, &base, toggle, at(r, c));
+                                }
+                            }
+                        }
+                    }
+                    if let Some(n) = now {
+                        for (r0, r1, c0, c1) in was.map_or_else(|| vec![n], |w| rect_diff(n, w)) {
+                            for r in r0..=r1 {
+                                for c in c0..=c1 {
+                                    changed |= band_enter(&mut selected, &mut band, toggle, at(r, c));
+                                }
+                            }
+                        }
+                    }
+                    let want_band = full(now);
+                    let want = marquee_selection(&base, want_band.clone(), toggle);
+                    assert_eq!(band, want_band, "toggle {toggle}, base {}, box {now:?}", base.len());
+                    assert_eq!(selected, want, "toggle {toggle}, base {}, box {now:?}", base.len());
+                    // a move that changed nothing about the selection says so, so the summary is not invalidated for it
+                    if was == now {
+                        assert!(!changed);
+                    }
+                    was = now;
+                }
+            }
+        }
+        // an item a layout names twice enters and leaves once
+        let (mut selected, mut band) = (HashSet::new(), HashSet::new());
+        assert!(band_enter(&mut selected, &mut band, true, 7));
+        assert!(!band_enter(&mut selected, &mut band, true, 7));
+        assert!(band_leave(&mut selected, &mut band, &HashSet::new(), true, 7));
+        assert!(!band_leave(&mut selected, &mut band, &HashSet::new(), true, 7));
+        assert!(selected.is_empty() && band.is_empty());
     }
 
     #[test]
@@ -2285,6 +2472,36 @@ fn select_between(selected: &mut HashSet<u32>, visible: &[u32], from: usize, to:
     add_between(selected, visible, from, to)
 }
 
+/// The visible indices `select_between` takes for `anchor` to `to`, as one inclusive range (`None`: none of them is shown).
+fn range_interval(anchor: usize, to: usize, len: usize) -> Option<(usize, usize)> {
+    let lo = anchor.min(to);
+    (lo < len).then(|| (lo, anchor.max(to).min(len - 1)))
+}
+
+/// A Shift step when the selection is already exactly `anchor` to `old` (see `RangeSel`): only the items the range gained or
+/// lost between `old` and `new` are inserted or removed, so holding Shift+Down over a range of tens of thousands costs the one
+/// row it grew by, not the whole range cleared and reinserted. Gives back the index the keyboard is left on and whether the
+/// selection changed. `visible` holds each entry once, as a listing's order does.
+fn extend_delta(selected: &mut HashSet<u32>, visible: &[u32], anchor: usize, old: usize, new: usize) -> (usize, bool) {
+    let mut changed = false;
+    let (was, now) = (range_interval(anchor, old, visible.len()), range_interval(anchor, new, visible.len()));
+    if let Some(was) = was {
+        for (lo, hi) in now.map_or_else(|| vec![was], |now| interval_diff(was, now)) {
+            for &ei in &visible[lo..=hi] {
+                changed |= selected.remove(&ei);
+            }
+        }
+    }
+    if let Some(now) = now {
+        for (lo, hi) in was.map_or_else(|| vec![now], |was| interval_diff(now, was)) {
+            for &ei in &visible[lo..=hi] {
+                changed |= selected.insert(ei);
+            }
+        }
+    }
+    (new.min(visible.len().saturating_sub(1)), changed)
+}
+
 /// Adds `visible[from..=to]` (either way round) to what is selected: Ctrl+Shift and a click, as in Explorer (issue 1227: a second
 /// run of files beside the first). Gives back the index the keyboard is left on.
 fn add_between(selected: &mut HashSet<u32>, visible: &[u32], from: usize, to: usize) -> usize {
@@ -2944,6 +3161,8 @@ pub struct FolderView {
     pointer_away: bool,
     /// Rubber-band selection in list-content coordinates.
     marquee: Option<Marquee>,
+    /// The range the selection is exactly, when it is one (see `RangeSel`).
+    range_sel: Option<RangeSel>,
     name_targets: HashMap<u32, NameTargets>,
     /// Where the selection box reaches now (window px, inside the list's area) and how far the pointer is past the area's top
     /// (negative) or bottom (positive) edge, which scrolls the list (`marquee_moved`).
@@ -3417,6 +3636,7 @@ impl FolderView {
             prefetch_serial: 0,
             pointer_away: false,
             marquee: None,
+            range_sel: None,
             name_targets: HashMap::new(),
             marquee_at: Point::default(),
             marquee_over: 0.,
@@ -7783,8 +8003,20 @@ impl FolderView {
 
     fn select_range(&mut self, from: usize, to: usize) {
         self.focus_walk = false;
-        self.cursor = Some(select_between(&mut self.selected, &self.visible, from, to));
-        self.bump_selection();
+        // A Shift step from the range already selected only moves its edge (see `extend_delta`); anything else (a first
+        // Shift+click, another anchor, the listing or the selection changed since) is made in full as before.
+        let delta = self.range_sel.filter(|r| {
+            r.anchor == from && r.sel_gen == self.selection_gen && r.view_gen == self.view_gen && r.entries_gen == self.entries_gen && r.visible == self.visible.len()
+        });
+        let (cursor, changed) = match delta {
+            Some(r) => extend_delta(&mut self.selected, &self.visible, from, r.to, to),
+            None => (select_between(&mut self.selected, &self.visible, from, to), true),
+        };
+        self.cursor = Some(cursor);
+        if changed {
+            self.bump_selection();
+        }
+        self.range_sel = Some(RangeSel { anchor: from, to, sel_gen: self.selection_gen, view_gen: self.view_gen, entries_gen: self.entries_gen, visible: self.visible.len() });
     }
 
     /// The keyboard came to the list with Tab (issue 38): the item it is on (else the first selected) is brought into view; with
@@ -10154,7 +10386,7 @@ impl FolderView {
             self.drag_origin = None;
             self.slow_click = None;
             self.hover_pick = None;
-            self.marquee = Some(Marquee { start, cur: start, base, toggle });
+            self.marquee = Some(Marquee::new(start, base, toggle));
             self.update_marquee(ev.position, cx);
             return;
         }
@@ -10192,7 +10424,7 @@ impl FolderView {
         let p = self.content_point(ev.position);
         let base = if ev.modifiers.control || ev.modifiers.shift { self.selected.clone() } else { HashSet::new() };
         let toggle = ev.modifiers.control && !ev.modifiers.shift;
-        self.marquee = Some(Marquee { start: p, cur: p, base, toggle });
+        self.marquee = Some(Marquee::new(p, base, toggle));
     }
 
     /// The pointer moved while a selection box is being drawn, wherever it is now: over the list, over another part of the window
@@ -10244,131 +10476,268 @@ impl FolderView {
         m.cur = cur;
         let (x0, x1) = (f32::from(m.start.x.min(cur.x)), f32::from(m.start.x.max(cur.x)));
         let (y0, y1) = (f32::from(m.start.y.min(cur.y)), f32::from(m.start.y.max(cur.y)));
-        // (the items under the box; `marquee_selection` puts them together with the selection the box started from)
-        let mut sel = HashSet::new();
+        let names_only = cx.global::<crate::settings::Settings>().details_name_only;
+        let stamp: BandStamp = (
+            self.view_gen,
+            self.entries_gen,
+            self.visible.len(),
+            self.rows.len(),
+            match self.view_mode { ViewMode::Details => 0, ViewMode::Grid => 1, ViewMode::Columns => 2 },
+            match self.grid_style { GridStyle::Tiles => 0, GridStyle::Cards => 1, GridStyle::List => 2, GridStyle::Photos => 3 },
+            self.list_rows,
+            self.grid_cols,
+            f32::from(self.content_width).to_bits(),
+            names_only,
+            self.photo_aspect_gen,
+        );
+        let key = self.band_key(x0, x1, y0, y1, names_only, cx);
+        // The same rows and columns under the same listing and layout, with the selection untouched since: the items under the
+        // box are the ones already selected, so only the box itself is redrawn. Before, every mouse move built the box's set
+        // afresh, unioned or flipped it against the selection the box started from into another new set, and bumped the
+        // selection, which made the status bar's summary walk the whole selection again, all for a box that had not crossed a
+        // row or a column.
+        if self.marquee.as_ref().is_some_and(|m| m.key == Some(key) && m.stamp == Some(stamp) && m.sel_gen == self.selection_gen) {
+            self.focus_walk = false;
+            cx.notify();
+            return;
+        }
+        let mut m = self.marquee.take().unwrap();
+        let delta = m.key.is_some() && m.stamp == Some(stamp) && m.sel_gen == self.selection_gen;
+        let changed = if delta {
+            self.apply_band_delta(&mut m, key, (x0, x1, y0, y1), cx)
+        } else {
+            // The first move of the box, or the listing, layout or selection changed under it: the items under it in full,
+            // put together with the selection it started from (`marquee_selection`), as every move did before.
+            let band = self.band_items(key, (x0, x1, y0, y1), cx);
+            let selected = if m.base.is_empty() { band.clone() } else { marquee_selection(&m.base, band.clone(), m.toggle) };
+            m.band = band;
+            let changed = selected != self.selected;
+            self.selected = selected;
+            changed
+        };
+        if changed {
+            self.bump_selection();
+        }
+        m.key = Some(key);
+        m.stamp = Some(stamp);
+        m.sel_gen = self.selection_gen;
+        self.marquee = Some(m);
+        self.focus_walk = false;
+        cx.notify();
+    }
+
+    /// The rows and columns a selection box from (`x0`, `y0`) to (`x1`, `y1`) touches, in list-content coordinates, named as a
+    /// `BandKey` without listing the items under it. The ranges are the ones the box always selected by, per view.
+    fn band_key(&mut self, x0: f32, x1: f32, y0: f32, y1: f32, names_only: bool, cx: &mut Context<Self>) -> BandKey {
         let n = self.visible.len();
-        if n > 0 && (y1 - y0 > 2.0 || x1 - x0 > 2.0) {
-            match self.view_mode {
-                ViewMode::Details => {
-                    let pad = 4.0;
-                    let names_only = cx.global::<crate::settings::Settings>().details_name_only;
-                    let area = Bounds::from_corners(point(px(x0), px(y0)), point(px(x1), px(y1)));
-                    let rows = if self.grouped() { self.rows.len() } else { n };
-                    // the list's own pitch: it puts row i at i x its height in WHOLE device pixels, so at 175 % a 30 px row is 29.71 px
-                    // apart and 30 drifted by 0.29 px a row, two rows off by row 100 (issue 807)
-                    let h = self
-                        .scroll
-                        .0
-                        .borrow()
-                        .last_item_size
-                        .map(|s| f32::from(s.contents.height) / (rows + self.tail).max(1) as f32)
-                        .filter(|h| *h > 1.0)
-                        .unwrap_or_else(|| f32::from(self.row_h()));
-                    if y1 >= pad {
-                        let first = ((y0 - pad).max(0.0) / h) as usize;
-                        let last = (((y1 - pad) / h) as usize).min(rows - 1);
-                        for r in first..=last.max(first).min(rows - 1) {
-                            let vi = if self.grouped() {
-                                match self.rows[r] {
-                                    Row::Item(vi) => vi,
-                                    Row::Header(..) => continue,
-                                }
-                            } else {
-                                r
-                            };
-                            if let Some(&ei) = self.visible.get(vi) {
-                                if !names_only || self.name_targets.get(&ei).is_some_and(|t| t.touches(area)) {
-                                    sel.insert(ei);
-                                }
-                            }
+        if n == 0 || (y1 - y0 <= 2.0 && x1 - x0 <= 2.0) {
+            return BandKey::Empty;
+        }
+        match self.view_mode {
+            ViewMode::Details => {
+                let pad = 4.0;
+                let grouped = self.grouped();
+                let rows = if grouped { self.rows.len() } else { n };
+                // the list's own pitch: it puts row i at i x its height in WHOLE device pixels, so at 175 % a 30 px row is 29.71 px
+                // apart and 30 drifted by 0.29 px a row, two rows off by row 100 (issue 807)
+                let h = self
+                    .scroll
+                    .0
+                    .borrow()
+                    .last_item_size
+                    .map(|s| f32::from(s.contents.height) / (rows + self.tail).max(1) as f32)
+                    .filter(|h| *h > 1.0)
+                    .unwrap_or_else(|| f32::from(self.row_h()));
+                if y1 < pad || rows == 0 {
+                    return BandKey::Empty;
+                }
+                let first = ((y0 - pad).max(0.0) / h) as usize;
+                let last = (((y1 - pad) / h) as usize).min(rows - 1);
+                if first > last {
+                    BandKey::Empty
+                } else if names_only {
+                    BandKey::Exact { photos: false, grouped, r0: first, r1: last, x0: x0.to_bits(), x1: x1.to_bits(), y0: y0.to_bits(), y1: y1.to_bits() }
+                } else {
+                    BandKey::Rect { kind: BandKind::Details { grouped }, r0: first, r1: last, c0: 0, c1: 0 }
+                }
+            }
+            ViewMode::Columns => {
+                // the current column's rows (28 px under 4 px of padding), while the band touches that column (issue 263: it
+                // was drawn over the first column and selected nothing)
+                let (pad, h) = (4.0, 28.0);
+                if y1 < pad || x1 < 0.0 || x0 > f32::from(self.active_column_width()) {
+                    return BandKey::Empty;
+                }
+                let first = ((y0 - pad).max(0.0) / h) as usize;
+                let last = (((y1 - pad) / h) as usize).min(n - 1);
+                if first > last { BandKey::Empty } else { BandKey::Rect { kind: BandKind::Columns, r0: first, r1: last, c0: 0, c1: 0 } }
+            }
+            ViewMode::Grid => {
+                let (pt, pl) = (8.0, 6.0 + f32::from(self.grid_center_offset(cx)));
+                let cw = f32::from(self.grid_cell_w(cx) + GRID_GAP);
+                let rh = f32::from(self.grid_row_h());
+                let cols = self.grid_cols.max(1);
+                // the list's own pitch for its lines, as Details takes it (issue 5105)
+                let contents_h = self.scroll.0.borrow().last_item_size.map(|s| f32::from(s.contents.height));
+                if self.list_rows > 0 {
+                    // the List filled column by column: the rows and the columns the band touches
+                    let rows = self.list_rows;
+                    let rh = marquee_pitch(contents_h, rows, rh);
+                    let (pt, pl) = (LIST_PAD_TOP, LIST_PAD_LEFT);
+                    if y1 < pt || x1 < pl {
+                        return BandKey::Empty;
+                    }
+                    let r0 = ((y0 - pt).max(0.0) / rh) as usize;
+                    let r1 = (((y1 - pt) / rh) as usize).min(rows - 1);
+                    // (a box starting below the last row still names that row of each column it touches, as it always has)
+                    BandKey::Rect { kind: BandKind::List { rows }, r0, r1: r1.max(r0), c0: self.list_col_at(x0), c1: self.list_col_at(x1) }
+                } else if self.photos() {
+                    if y1 < pt || x1 < pl {
+                        BandKey::Empty
+                    } else {
+                        BandKey::Exact { photos: true, grouped: false, r0: 0, r1: 0, x0: x0.to_bits(), x1: x1.to_bits(), y0: y0.to_bits(), y1: y1.to_bits() }
+                    }
+                } else if self.grid_grouped() {
+                    if y1 < pt {
+                        return BandKey::Empty;
+                    }
+                    // lines one slice high: every row of tiles a slice of the band touches
+                    let units = self.grid_units_now();
+                    let unit = marquee_pitch(contents_h, units.0.len() + self.tail, f32::from(self.grid_slices().1));
+                    let u0 = ((y0 - pt).max(0.0) / unit) as usize;
+                    let u1 = (((y1 - pt) / unit) as usize).min(units.0.len().saturating_sub(1));
+                    match marquee_cols(x0, x1, pl, f32::from(self.content_width), cw, cols, gpui::layout_rtl()) {
+                        Some((c0, c1)) if u0 <= u1 => BandKey::Rect { kind: BandKind::GroupedGrid, r0: u0, r1: u1, c0, c1 },
+                        _ => BandKey::Empty,
+                    }
+                } else {
+                    if y1 < pt {
+                        return BandKey::Empty;
+                    }
+                    let rh = marquee_pitch(contents_h, n.div_ceil(cols) + self.tail, rh);
+                    let r0 = ((y0 - pt).max(0.0) / rh) as usize;
+                    // rows past the last item hold nothing, so the box is named by the last row that does
+                    let r1 = (((y1 - pt) / rh) as usize).min((n - 1) / cols);
+                    match marquee_cols(x0, x1, pl, f32::from(self.content_width), cw, cols, gpui::layout_rtl()) {
+                        Some((c0, c1)) if r0 <= r1 => BandKey::Rect { kind: BandKind::Grid { cols }, r0, r1, c0, c1 },
+                        _ => BandKey::Empty,
+                    }
+                }
+            }
+        }
+    }
+
+    /// The entry at a box's row and column, when that place holds one (a group header and a short row's missing tiles do not).
+    fn band_item(&self, kind: BandKind, r: usize, c: usize, units: Option<&[GridUnit]>) -> Option<u32> {
+        let vi = match kind {
+            BandKind::Details { grouped: true } => match self.rows.get(r) {
+                Some(Row::Item(vi)) => *vi,
+                _ => return None,
+            },
+            BandKind::Details { grouped: false } | BandKind::Columns => r,
+            BandKind::Grid { cols } => r.checked_mul(cols)?.checked_add(c)?,
+            BandKind::List { rows } => c.checked_mul(rows)?.checked_add(r)?,
+            BandKind::GroupedGrid => match units?.get(r) {
+                Some(GridUnit::Tiles { start, len, .. }) if c < *len => start + c,
+                _ => return None,
+            },
+        };
+        self.visible.get(vi).copied()
+    }
+
+    /// Every item under the box `key` names, in full: the first move of a box, and the two exact-edge layouts.
+    fn band_items(&mut self, key: BandKey, (x0, x1, y0, y1): (f32, f32, f32, f32), cx: &mut Context<Self>) -> HashSet<u32> {
+        let mut band = HashSet::new();
+        match key {
+            BandKey::Empty => {}
+            BandKey::Rect { kind, r0, r1, c0, c1 } => {
+                let units = matches!(kind, BandKind::GroupedGrid).then(|| self.grid_units_now());
+                for r in r0..=r1 {
+                    for c in c0..=c1 {
+                        if let Some(ei) = self.band_item(kind, r, c, units.as_ref().map(|u| u.0.as_slice())) {
+                            band.insert(ei);
                         }
                     }
                 }
-                ViewMode::Columns => {
-                    // the current column's rows (28 px under 4 px of padding), while the band touches that column (issue 263: it
-                    // was drawn over the first column and selected nothing)
-                    let (pad, h) = (4.0, 28.0);
-                    if y1 >= pad && x1 >= 0.0 && x0 <= f32::from(self.active_column_width()) {
-                        let first = ((y0 - pad).max(0.0) / h) as usize;
-                        let last = (((y1 - pad) / h) as usize).min(n - 1);
-                        for vi in first..=last.max(first).min(n - 1) {
-                            sel.insert(self.visible[vi]);
-                        }
+            }
+            BandKey::Exact { photos: true, .. } => {
+                // the pictures and tiles the band touches, from the Photos layout's own rows
+                let (pt, pl) = (8.0, 6.0 + f32::from(self.grid_center_offset(cx)));
+                let layout = self.photo_layout_now();
+                for vi in layout.hit((y0 - pt).max(0.)..(y1 - pt), (x0 - pl).max(0.)..(x1 - pl)) {
+                    if let Some(&ei) = self.visible.get(vi) {
+                        band.insert(ei);
                     }
                 }
-                ViewMode::Grid => {
-                    let (pt, pl) = (8.0, 6.0 + f32::from(self.grid_center_offset(cx)));
-                    let cw = f32::from(self.grid_cell_w(cx) + GRID_GAP);
-                    let rh = f32::from(self.grid_row_h());
-                    let cols = self.grid_cols.max(1);
-                    // the list's own pitch for its lines, as Details takes it (issue 5105)
-                    let contents_h = self.scroll.0.borrow().last_item_size.map(|s| f32::from(s.contents.height));
-                    if self.list_rows > 0 {
-                        // the List filled column by column: the rows and the columns the band touches
-                        let rows = self.list_rows;
-                        let rh = marquee_pitch(contents_h, rows, rh);
-                        let (pt, pl) = (LIST_PAD_TOP, LIST_PAD_LEFT);
-                        if y1 >= pt && x1 >= pl {
-                            let r0 = ((y0 - pt).max(0.0) / rh) as usize;
-                            let r1 = (((y1 - pt) / rh) as usize).min(rows - 1);
-                            let (c0, c1) = (self.list_col_at(x0), self.list_col_at(x1));
-                            for c in c0..=c1 {
-                                for r in r0..=r1.max(r0) {
-                                    if let Some(&ei) = self.visible.get(c * rows + r) {
-                                        sel.insert(ei);
-                                    }
-                                }
-                            }
-                        }
-                    } else if self.photos() && y1 >= pt && x1 >= pl {
-                        // the pictures and tiles the band touches, from the Photos layout's own rows
-                        let layout = self.photo_layout_now();
-                        for vi in layout.hit((y0 - pt).max(0.)..(y1 - pt), (x0 - pl).max(0.)..(x1 - pl)) {
-                            if let Some(&ei) = self.visible.get(vi) {
-                                sel.insert(ei);
-                            }
-                        }
-                    } else if self.grid_grouped() && y1 >= pt {
-                        // lines one slice high: every row of tiles a slice of the band touches
-                        let units = self.grid_units_now();
-                        let unit = marquee_pitch(contents_h, units.0.len() + self.tail, f32::from(self.grid_slices().1));
-                        let u0 = ((y0 - pt).max(0.0) / unit) as usize;
-                        let u1 = (((y1 - pt) / unit) as usize).min(units.0.len().saturating_sub(1));
-                        let touched = marquee_cols(x0, x1, pl, f32::from(self.content_width), cw, cols, gpui::layout_rtl());
-                        for u in u0..=u1 {
-                            let Some((c0, c1)) = touched else { break };
-                            if let Some(GridUnit::Tiles { start, len, .. }) = units.0.get(u) {
-                                for c in c0..=c1.min(len - 1) {
-                                    if let Some(&ei) = self.visible.get(start + c) {
-                                        sel.insert(ei);
-                                    }
-                                }
-                            }
-                        }
-                    } else if y1 >= pt {
-                        let rh = marquee_pitch(contents_h, n.div_ceil(cols) + self.tail, rh);
-                        let r0 = ((y0 - pt).max(0.0) / rh) as usize;
-                        let r1 = ((y1 - pt) / rh) as usize;
-                        let touched = marquee_cols(x0, x1, pl, f32::from(self.content_width), cw, cols, gpui::layout_rtl());
-                        for r in r0..=r1 {
-                            let Some((c0, c1)) = touched else { break };
-                            for c in c0..=c1 {
-                                let vi = r * cols + c;
-                                if vi < n {
-                                    sel.insert(self.visible[vi]);
-                                }
-                            }
+            }
+            BandKey::Exact { grouped, r0, r1, .. } => {
+                // Details kept to the name: a row is under the box only where its name or icon is touched
+                let area = Bounds::from_corners(point(px(x0), px(y0)), point(px(x1), px(y1)));
+                for r in r0..=r1 {
+                    if let Some(ei) = self.band_item(BandKind::Details { grouped }, r, 0, None)
+                        && self.name_targets.get(&ei).is_some_and(|t| t.touches(area))
+                    {
+                        band.insert(ei);
+                    }
+                }
+            }
+        }
+        band
+    }
+
+    /// The box moved to `key` from the one it last named, under the same listing and layout: only the rows and columns that
+    /// entered or left it are taken on or off the selection, against `base` and Ctrl exactly as the full union or flip did.
+    /// Gives back whether the selection changed.
+    fn apply_band_delta(&mut self, m: &mut Marquee, key: BandKey, edges: (f32, f32, f32, f32), cx: &mut Context<Self>) -> bool {
+        let rect = |k: BandKey| match k {
+            BandKey::Rect { kind, r0, r1, c0, c1 } => Some((kind, (r0, r1, c0, c1))),
+            _ => None,
+        };
+        let (old, new) = (m.key.unwrap_or(BandKey::Empty), key);
+        if matches!(old, BandKey::Exact { .. }) || matches!(new, BandKey::Exact { .. }) || (rect(old).is_some() && rect(new).is_some() && rect(old).map(|r| r.0) != rect(new).map(|r| r.0)) {
+            // an exact-edge layout (or a kind the stamp should have caught): the items under the box in full, and only the
+            // difference from the ones under it before is applied, so `base` is still never unioned afresh
+            let band = self.band_items(key, edges, cx);
+            let mut changed = false;
+            for &ei in band.iter() {
+                if !m.band.contains(&ei) {
+                    changed |= band_enter(&mut self.selected, &mut m.band, m.toggle, ei);
+                }
+            }
+            let leaving: Vec<u32> = m.band.iter().copied().filter(|ei| !band.contains(ei)).collect();
+            for ei in leaving {
+                changed |= band_leave(&mut self.selected, &mut m.band, &m.base, m.toggle, ei);
+            }
+            return changed;
+        }
+        let units = matches!(rect(old).or_else(|| rect(new)).map(|r| r.0), Some(BandKind::GroupedGrid)).then(|| self.grid_units_now());
+        let units = units.as_ref().map(|u| u.0.as_slice());
+        let mut changed = false;
+        if let Some((kind, was)) = rect(old) {
+            let strips = rect(new).map_or_else(|| vec![was], |(_, now)| rect_diff(was, now));
+            for (r0, r1, c0, c1) in strips {
+                for r in r0..=r1 {
+                    for c in c0..=c1 {
+                        if let Some(ei) = self.band_item(kind, r, c, units) {
+                            changed |= band_leave(&mut self.selected, &mut m.band, &m.base, m.toggle, ei);
                         }
                     }
                 }
             }
         }
-        if let Some(m) = self.marquee.as_ref() {
-            self.selected = marquee_selection(&m.base, sel, m.toggle);
-            self.bump_selection();
+        if let Some((kind, now)) = rect(new) {
+            let strips = rect(old).map_or_else(|| vec![now], |(_, was)| rect_diff(now, was));
+            for (r0, r1, c0, c1) in strips {
+                for r in r0..=r1 {
+                    for c in c0..=c1 {
+                        if let Some(ei) = self.band_item(kind, r, c, units) {
+                            changed |= band_enter(&mut self.selected, &mut m.band, m.toggle, ei);
+                        }
+                    }
+                }
+            }
         }
-        self.focus_walk = false;
-        cx.notify();
+        changed
     }
 
     fn render_marquee(&self, p: &Palette) -> Option<AnyElement> {
@@ -18876,7 +19245,7 @@ mod filter_enter_tests {
 mod extend_selection_tests {
     use std::collections::HashSet;
 
-    use super::{Entry, add_between, extend_range, focus_in_selection, patch_entries, remapped_place, restored_place, select_between};
+    use super::{Entry, add_between, extend_delta, extend_range, focus_in_selection, patch_entries, remapped_place, restored_place, select_between};
 
     #[test]
     fn ctrl_shift_adds_a_second_run_to_the_first() {
@@ -18974,6 +19343,33 @@ mod extend_selection_tests {
         // Empty new list or absent prior cursor yields None.
         assert_eq!(restored_place(Some("a.txt"), Some(0), &patch.fresh, &[]), None);
         assert_eq!(restored_place(None, None, &patch.fresh, &new_visible), None);
+    }
+
+    #[test]
+    fn a_shift_step_by_delta_selects_what_rebuilding_the_range_would() {
+        // the cursor walked both ways round the anchor, past both ends of the list, and back: after every step the
+        // delta-applied selection is the range made in full, and a step that moved nothing says it changed nothing
+        for (n, anchor) in [(20u32, 5usize), (20, 0), (20, 19), (1, 0), (20, 25)] {
+            let visible: Vec<u32> = (0..n).map(|i| i * 7 % 23).collect();
+            let walk = [anchor, anchor + 1, anchor + 9, anchor + 30, 12, 5, 4, 0, 3, anchor, anchor];
+            let mut sel = HashSet::new();
+            select_between(&mut sel, &visible, anchor, walk[0]);
+            let mut was = walk[0];
+            for &next in &walk[1..] {
+                let before = sel.clone();
+                let (at, changed) = extend_delta(&mut sel, &visible, anchor, was, next);
+                let mut want = HashSet::new();
+                let want_cursor = select_between(&mut want, &visible, anchor, next);
+                assert_eq!(sel, want, "{n} items, anchor {anchor}, to {next}");
+                assert_eq!(at, want_cursor);
+                assert_eq!(changed, sel != before, "{n} items, anchor {anchor}, to {next}");
+                was = next;
+            }
+        }
+        // nothing shown at all
+        let mut sel = HashSet::new();
+        assert_eq!(extend_delta(&mut sel, &[], 0, 0, 5), (0, false));
+        assert!(sel.is_empty());
     }
 
     #[test]
