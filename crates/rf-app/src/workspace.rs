@@ -11223,7 +11223,10 @@ impl Workspace {
             .child(div().w(px(1.)).h(px(20.)).mx_1().flex_shrink_0().bg(p.divider))
             .child(div().text_xs().min_w_0().truncate().text_color(p.text_secondary).child(count))
             .children(st.status.as_ref().map(|(s, problem)| {
-                div().text_xs().min_w_0().ml_2().truncate().text_color(if *problem { p.danger } else { p.text_secondary }).child(s.clone())
+                // (cut short in a narrow window, and what it cuts is why something was not deleted: the pointer shows all of it)
+                let tip = SharedString::from(s.clone());
+                div().id("rb-status").text_xs().min_w_0().ml_2().truncate().text_color(if *problem { p.danger } else { p.text_secondary }).child(tip.clone())
+                    .tooltip(move |_, cx| rf_ui::tooltip::text(tip.clone(), cx))
             }))
             .child(div().flex_1())
             .child(
