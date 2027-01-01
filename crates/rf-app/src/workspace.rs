@@ -4767,7 +4767,7 @@ impl Workspace {
             FolderEvent::NetworkSharePassword(root, refused) => this.ask_share_password(root.clone(), *refused, emitter.clone(), window, cx),
             FolderEvent::Picked(paths) => crate::picker::picked(this, paths.clone(), window, cx),
             FolderEvent::PickerText(text) => crate::picker::pasted_text(this, text, window, cx),
-            FolderEvent::SidebarMenu(path) => this.sidebar_menu(path.clone(), window, cx),
+            FolderEvent::SidebarMenu(path) => this.sidebar_menu(path.clone(), None, window, cx),
             FolderEvent::NetworkMenu => this.network_menu(window, cx),
             #[cfg(target_os = "linux")]
             FolderEvent::ConnectNetwork(uri, open) => {
@@ -9236,7 +9236,7 @@ impl Workspace {
 
     /// Right-click on a sidebar folder/drive: the Explorer menu (eject, properties, format…)
     /// plus open in new tab/window and pin/unpin.
-    fn sidebar_menu(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+    fn sidebar_menu(&mut self, path: PathBuf, network_row: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
         #[cfg(windows)]
         let shift = unsafe {
             windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(windows::Win32::UI::Input::KeyboardAndMouse::VK_SHIFT.0 as i32) < 0
@@ -9248,7 +9248,7 @@ impl Workspace {
             self.address_menu(path, address, window, cx);
             return;
         }
-        self.sidebar_menu_at(path, shift, window.mouse_position(), window, cx);
+        self.sidebar_menu_at(path, network_row, shift, window.mouse_position(), window, cx);
     }
 
     /// The menu of a right click on Network (the sidebar's entry and heading, Home's network heading, the crumb): Open, the Windows
@@ -9340,7 +9340,7 @@ impl Workspace {
     }
 
     /// The sidebar's folder menu at `at`; `classic`: Windows' own menu (extended verbs) instead of ours.
-    fn sidebar_menu_at(&mut self, path: PathBuf, classic: bool, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+    fn sidebar_menu_at(&mut self, path: PathBuf, network_row: Option<&str>, classic: bool, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         use crate::fluent_menu::{Item, Menu, MenuIcon, Sub};
         // Settings › Context menu › "Always the classic Windows menu" holds here as in the file list: the sidebar's items and Home's
         // cards (Quick access, drives) come through this menu and kept opening ours (Discord report, Windows 10 LTSC, 1.3.1). Every
@@ -9642,9 +9642,9 @@ impl Workspace {
             // A network location is a shortcut: Delete takes the shortcut away, as Explorer's does. It was handed on as the address the
             // shortcut points at, and the server was told to delete what it holds (issue 8853). A pinned one keeps the pin's menu.
             #[cfg(windows)]
-            let location = (!is_pinned).then(|| self.places.read(cx).network.iter().find(|(_, t)| *t == path).map(|(name, _)| name.clone())).flatten();
+            let location = crate::network_menu::location_to_remove(&self.places.read(cx).network, &path, network_row, is_pinned);
             #[cfg(not(windows))]
-            let location = None::<String>;
+            let location = { let _ = network_row; None::<String> };
             let root = root || crate::network_menu::is_server_root(&path);
             let trash = match location {
                 Some(name) => {
@@ -11557,7 +11557,7 @@ impl Workspace {
                             MouseButton::Right,
                             cx.listener(move |this, _: &MouseDownEvent, window, cx| {
                                 cx.stop_propagation();
-                                this.sidebar_menu(dir.clone(), window, cx);
+                                this.sidebar_menu(dir.clone(), None, window, cx);
                             }),
                         )
                     })
@@ -11745,7 +11745,7 @@ impl Workspace {
         cx: &mut Context<Self>,
         theme_names: &'static [&'static str],
     ) -> impl IntoElement + use<> {
-        self.sidebar_item_with_shell_icon(id, icon, icon_color, label, target, active, pin_indicator, extra, p, cx, theme_names, None)
+        self.sidebar_item_with_shell_icon(id, icon, icon_color, label, target, active, pin_indicator, extra, p, cx, theme_names, None, None)
     }
 
     /// The picture a tab shows for its folder: the icon pack's, Windows' own when the tabs show those (`windows_icons`), or else the
@@ -11806,6 +11806,7 @@ impl Workspace {
         cx: &mut Context<Self>,
         theme_names: &'static [&'static str],
         shell_icon: Option<&str>,
+        network_row: Option<String>,
     ) -> impl IntoElement + use<> {
         let target2 = target.clone();
         let target3 = target.clone();
@@ -12121,7 +12122,7 @@ impl Workspace {
                     MouseButton::Right,
                     cx.listener(move |this, _: &MouseDownEvent, window, cx| {
                         cx.stop_propagation();
-                        this.sidebar_menu(path.clone(), window, cx);
+                        this.sidebar_menu(path.clone(), network_row.as_deref(), window, cx);
                     }),
                 )
             })
@@ -12771,6 +12772,7 @@ impl Workspace {
                     cx,
                     crate::icon_theme::FOLDER_NAMES,
                     Some(known.this_pc_name()),
+                    None,
                 );
                 col = col.child(row);
             }
@@ -12983,6 +12985,7 @@ impl Workspace {
                     cx,
                     names,
                     c.shell_icon.as_deref(),
+                    None,
                 ));
             }
             #[cfg(windows)]
@@ -13050,7 +13053,7 @@ impl Workspace {
             for (i, (name, target)) in network.into_iter().enumerate() {
                 let loc = Location::Path(target);
                 let active = cur == loc;
-                col = col.child(self.sidebar_item(("sb-net", i).into(), L::Network, p.text_secondary, name, loc, active, false, None, p, cx, &["folder-network", "folder-remote", "network-server"]));
+                col = col.child(self.sidebar_item_with_shell_icon(("sb-net", i).into(), L::Network, p.text_secondary, name.clone(), loc, active, false, None, p, cx, &["folder-network", "folder-remote", "network-server"], None, Some(name)));
             }
             col = col.children(net_drive_rows);
         }
