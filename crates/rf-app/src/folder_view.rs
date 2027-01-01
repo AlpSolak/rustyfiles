@@ -1665,6 +1665,38 @@ fn compute_view_ranked(entries: &[Entry], filter: &Filter, sort: SortSpec, then:
     view_from_sorted(entries, Arc::new(all), filter, sort, then, group, extra)
 }
 
+/// The order in `sorted_cache`, when it is the order `sort.compare` gives the entries, so a caller can walk it instead of
+/// sorting again: the same spec and the same entries, no keys after the first (the cache is keyed by the spec alone, so a
+/// chain's order would pass for the spec's own), a key the entries alone answer (a tag or path order is made from ranks,
+/// where `compare` falls back to the name), and no sort by a property column in force (its order stands in the same cache,
+/// under the same spec).
+fn cached_sort_order<'a>(cached: Option<&'a (SortSpec, u64, Arc<Vec<u32>>)>, sort: SortSpec, entries_gen: u64, entries: usize, then: &SortThen, property_sort: bool) -> Option<&'a [u32]> {
+    if !then.is_empty() || sort.key.needs_ranks() || property_sort {
+        return None;
+    }
+    match cached {
+        Some((spec, generation, order)) if *spec == sort && *generation == entries_gen && order.len() == entries => Some(order),
+        _ => None,
+    }
+}
+
+/// The rows kept for a side column as its folder is left (see `keep_list_as_column`): the entries `keep` accepts, in
+/// `sort.compare` order. With `order` (from [`cached_sort_order`]) they are read off it and nothing is sorted; without
+/// one they are collected in listing order and sorted, as before. The two give the same rows, ties included: an order the
+/// cache holds for such a sort breaks a tie `compare` cannot by the entry's place in the listing (the sort's own
+/// tie-break, and the watcher's patch inserts after its equals), which is the order the kept entries stand in before the
+/// stable sort.
+fn kept_column_rows(entries: &[Entry], order: Option<&[u32]>, sort: SortSpec, keep: impl Fn(u32, &Entry) -> bool) -> Vec<Entry> {
+    match order {
+        Some(order) => order.iter().copied().filter(|&i| entries.get(i as usize).is_some_and(|e| keep(i, e))).map(|i| entries[i as usize].clone()).collect(),
+        None => {
+            let mut rows: Vec<Entry> = entries.iter().enumerate().filter(|(i, e)| keep(*i as u32, e)).map(|(_, e)| e.clone()).collect();
+            rows.sort_by(|a, b| sort.compare(a, b));
+            rows
+        }
+    }
+}
+
 /// A folder's entries after the watcher's changes (see `apply_patch`).
 struct EntryPatch {
     // Only a named write can distinguish an in-place export from an unchanged file (#4192).
@@ -3766,10 +3798,11 @@ impl FolderView {
         let Location::Path(dir) = self.location() else { return };
         let (dir, filter, sort) = (dir.clone(), self.column_filter(), self.sort);
         let shown = filter.prepare();
-        let mut rows: Vec<Entry> = self.entries.iter().enumerate()
-            .filter(|(i, e)| shown.accepts(e) && self.keeps_picker_link(*i as u32, e, &filter))
-            .map(|(_, e)| e.clone()).collect();
-        rows.sort_by(|a, b| sort.compare(a, b));
+        // the list already stands in this order (`sorted_cache`): walking it and leaving out what the column leaves out
+        // gives the same rows, without sorting up to KEPT_COLUMN_MOST entries again on the interface thread at every
+        // step to another folder
+        let order = cached_sort_order(self.sorted_cache.as_ref(), sort, self.entries_gen, self.entries.len(), &self.sort_then, self.props.sort_active());
+        let rows = kept_column_rows(&self.entries, order, sort, |i, e| shown.accepts(e) && self.keeps_picker_link(i, e, &filter));
         self.column_reads.forget(&dir);
         self.column_cache.insert(dir, Arc::new(rows));
     }
@@ -6251,7 +6284,8 @@ impl FolderView {
             Some((sort, generation, s)) if *sort == self.sort && *generation == self.entries_gen && s.len() == old_n && !sort.key.needs_ranks() => {
                 let mut v: Vec<u32> = s.iter().filter_map(|&i| Some(remap[i as usize]).filter(|&j| j != u32::MAX)).collect();
                 for j in kept..fresh.len() {
-                    let pos = v.partition_point(|&x| self.sort.compare_then(&self.sort_then, &fresh[x as usize], &fresh[j]) == std::cmp::Ordering::Less);
+                    // after its equals: a tie the comparison cannot break keeps the listing's order, as a fresh sort gives
+                    let pos = v.partition_point(|&x| self.sort.compare_then(&self.sort_then, &fresh[x as usize], &fresh[j]) != std::cmp::Ordering::Greater);
                     v.insert(pos, j as u32);
                 }
                 Some(v)
@@ -15973,6 +16007,65 @@ mod tile_tests {
         }
     }
 
+    /// The rows kept for a side column as its folder is left: walking the cached order gives the rows sorting the kept
+    /// entries by `compare` gives, for every key the cache may be walked for and in both directions, ties included; and
+    /// the guard refuses every cache that is not that order, so those fall back to the sort.
+    #[test]
+    fn kept_column_rows_from_the_cached_order_match_sorting_them() {
+        use super::{cached_sort_order, kept_column_rows};
+        use rf_core::{Entry, EntryKind, SortThen, entry::attrs, sort::{SortDir, SortKey, SortSpec}};
+        use std::sync::Arc;
+        // ties in every field a key reads, and two folders shown under one name (a localized label, and a folder really
+        // called that): `compare` cannot tell those apart at all, so their listing order has to survive either way
+        let mut entries = vec![
+            Entry::new("b10.txt", EntryKind::File, 5, 100, 7, 0),
+            Entry::new("B2.txt", EntryKind::File, 5, 100, 7, 0),
+            Entry::new("a.txt", EntryKind::File, 5, 90, 7, 0),
+            Entry::new("c.txt", EntryKind::File, 9, 100, 3, 0),
+            Entry::new("Downloads", EntryKind::Dir, 0, 100, 7, 0),
+            Entry::new("İndirilenler", EntryKind::Dir, 0, 100, 7, 0),
+            Entry::new("z", EntryKind::Dir, 0, 50, 1, 0),
+            Entry::new(".gizli", EntryKind::File, 5, 100, 7, 0),
+        ];
+        entries[4].label = Some("İndirilenler".into());
+        // sync states: only in the cloud, here, and (the rest) none
+        entries[0].cloud = true;
+        entries[0].attrs = attrs::OFFLINE;
+        entries[1].cloud = true;
+        let names = |rows: &[Entry]| rows.iter().map(|e| e.name.to_string()).collect::<Vec<_>>();
+        for key in [SortKey::Name, SortKey::Modified, SortKey::Created, SortKey::Size, SortKey::Type, SortKey::Sync] {
+            for dir in [SortDir::Asc, SortDir::Desc] {
+                for (dirs_first, files_first) in [(true, false), (false, true), (false, false)] {
+                    let sort = SortSpec { key, dir, dirs_first, files_first };
+                    let mut order: Vec<u32> = (0..entries.len() as u32).collect();
+                    sort.sort_indices(&entries, &mut order);
+                    for even_only in [false, true] {
+                        let keep = |i: u32, _: &Entry| !even_only || i % 2 == 0;
+                        let walked = kept_column_rows(&entries, Some(&order), sort, keep);
+                        let sorted = kept_column_rows(&entries, None, sort, keep);
+                        assert_eq!(names(&walked), names(&sorted), "{key:?} {dir:?} dirs_first={dirs_first} files_first={files_first} even_only={even_only}");
+                    }
+                }
+            }
+        }
+        // the guard: only the same spec, the same entries, one key, no ranks and no property sort may be walked
+        let sort = SortSpec::default();
+        let cached = Some((sort, 3, Arc::new(vec![0, 1, 2])));
+        assert_eq!(cached_sort_order(cached.as_ref(), sort, 3, 3, &SortThen::NONE, false), Some(&[0, 1, 2][..]));
+        assert_eq!(cached_sort_order(None, sort, 3, 3, &SortThen::NONE, false), None);
+        assert_eq!(cached_sort_order(cached.as_ref(), SortSpec { dir: SortDir::Desc, ..sort }, 3, 3, &SortThen::NONE, false), None, "another spec");
+        assert_eq!(cached_sort_order(cached.as_ref(), sort, 4, 3, &SortThen::NONE, false), None, "the entries changed");
+        assert_eq!(cached_sort_order(cached.as_ref(), sort, 3, 2, &SortThen::NONE, false), None, "another entry count");
+        let then = SortThen::from_list(SortKey::Name, &[(SortKey::Size, SortDir::Asc)]);
+        assert_eq!(cached_sort_order(cached.as_ref(), sort, 3, 3, &then, false), None, "keys after the first");
+        assert_eq!(cached_sort_order(cached.as_ref(), sort, 3, 3, &SortThen::NONE, true), None, "a property sort stands in the cache");
+        for key in [SortKey::Tag, SortKey::Path] {
+            let ranked = SortSpec { key, ..sort };
+            let cached = Some((ranked, 3, Arc::new(vec![0, 1, 2])));
+            assert_eq!(cached_sort_order(cached.as_ref(), ranked, 3, 3, &SortThen::NONE, false), None, "{key:?} is made from ranks");
+        }
+    }
+
     /// Shell items (a connected phone, issue 1084) sort, group and filter on all five entry keys, including Date created when the
     /// device supplies `PKEY_DateCreated` and undated fallback when it does not.
     #[test]
@@ -16553,7 +16646,8 @@ impl ColumnReads {
 /// How many items one read of a side column's folder hands over at a time.
 const SIDE_COLUMN_BATCH: usize = 4096;
 
-/// The largest folder whose rows are kept for a side column as it is left: they are copied and sorted on the interface thread.
+/// The largest folder whose rows are kept for a side column as it is left: they are copied on the interface thread, and sorted
+/// there too when the list's cached order cannot be walked for them (see `cached_sort_order`).
 const KEPT_COLUMN_MOST: usize = 2000;
 
 const COL_W: Pixels = px(250.);
