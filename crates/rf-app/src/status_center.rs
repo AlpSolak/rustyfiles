@@ -2830,6 +2830,12 @@ pub fn delete(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool) {
     delete_ex(cx, paths, permanent, DeleteHistory::Record)
 }
 
+/// Like [`delete`], then runs `after` when the job ends (shell views backed by disk paths use it to drop deleted rows or refresh,
+/// issue #8911).
+pub(crate) fn delete_then(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, after: Option<OnDone>) {
+    delete_ex_then(cx, paths, permanent, DeleteHistory::Record, after)
+}
+
 /// What an operation works on, by name: the one item's name, or the first item's name and how many more ("photo1.jpg + 4 more").
 /// The cards said "1 item" or "5 items", which did not tell one running operation from another, nor what had just been deleted
 /// (issue 296). A long name is cut in its middle, so that its beginning and its extension stay.
@@ -2862,6 +2868,10 @@ pub(crate) enum DeleteHistory {
 }
 
 pub(crate) fn delete_ex(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, history: DeleteHistory) {
+    delete_ex_then(cx, paths, permanent, history, None)
+}
+
+fn delete_ex_then(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, history: DeleteHistory, after: Option<OnDone>) {
     if has_root(&paths) {
         return root_notice(cx);
     }
@@ -2869,11 +2879,11 @@ pub(crate) fn delete_ex(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent:
     // every window
     cx.defer(move |cx| {
         crate::workspace::release_paths(&paths, cx);
-        delete_now(cx, paths, permanent, history);
+        delete_now(cx, paths, permanent, history, after);
     });
 }
 
-fn delete_now(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, history: DeleteHistory) {
+fn delete_now(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, history: DeleteHistory, after: Option<OnDone>) {
     let record = matches!(history, DeleteHistory::Record);
     // a pinned folder that is deleted leaves the sidebar (its question was answered before this)
     crate::places::pins_drop(cx, &paths);
@@ -2891,7 +2901,7 @@ fn delete_now(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, his
     let listed = paths.clone();
     let deleted = paths.clone();
     let (reread, noted) = reread_after();
-    let on_done: OnDone = Box::new(move |_, cx: &mut App| {
+    let on_done: OnDone = Box::new(move |ok, cx: &mut App| {
         reread(cx);
         crate::disk_usage::forget_deleted(cx, deleted.clone());
         // what was deleted leaves the tags and Home's recent list (only what is really gone: a part that failed stays)
@@ -2899,6 +2909,9 @@ fn delete_now(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, his
         crate::tags::forget_deleted(cx, deleted);
         if !permanent {
             crate::workspace::reload_bins(cx);
+        }
+        if let Some(after) = after {
+            after(ok, cx);
         }
     });
     let id = start_with_id(cx, title, move |t| {
