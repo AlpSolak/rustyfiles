@@ -3746,7 +3746,15 @@ fn apply_reloaded(fresh: Option<Settings>, stamp: Option<SystemTime>, cx: &mut A
     fresh.apply_side_effects();
     let new = Prefs::of(&fresh);
     rf_win::dock::attention::set_ignored(fresh.dock_ignore_attention);
+    let icons = cx.try_global::<Settings>().map(|old| (crate::settings::icon_source_changed(old, &fresh), old.theme != fresh.theme));
     cx.set_global(fresh);
+    // (the desktop's icons are drawn by this process, with pictures of its own)
+    if let Some((source, theme)) = icons {
+        crate::settings::follow_icon_source(source, theme, cx);
+        if source {
+            cx.refresh_windows();
+        }
+    }
     // The desktop follows the file manager's font, even while a dock panel has its own input theme.
     if super::parts::runs(cx.global::<Settings>(), super::parts::Part::Desktop) {
         crate::settings::refresh_interface_font(cx);
