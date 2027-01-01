@@ -15400,7 +15400,7 @@ fn drop_extract_labels(sources: &[PathBuf], dest: &std::path::Path) -> Option<(S
     let named = if sources.len() > 1 {
         t!("Her birini kendi klasörüne çıkar").to_string()
     } else {
-        format!("{} {}\\", t!("Klasöre çıkar:"), crate::ops::archive_stem(&sources[0]))
+        format!("{} {}\\", t!("Klasöre çıkar:"), rf_archive::own_dir_name(&sources[0]))
     };
     Some((here, named))
 }
@@ -20016,6 +20016,12 @@ mod launch_reuse_tests {
         // Compound archive extension (e.g. .tar.gz) strips both suffixes.
         let (_, tar_named) = drop_extract_labels(&[PathBuf::from("photos.tar.gz")], &dir).expect("tar.gz should offer extraction");
         assert!(tar_named.contains("photos\\"), "expected photos stem in {tar_named:?}");
+
+        // The label names the folder the extraction makes: for comic.cbz it said "comic.cbz\" and the files went to "comic".
+        for (name, folder) in [("comic.cbz", "comic"), ("app.jar", "app"), ("x.part1.rar", "x"), ("x.7z.001", "x")] {
+            let (_, named) = drop_extract_labels(&[PathBuf::from(name)], &dir).unwrap_or_else(|| panic!("{name} should offer extraction"));
+            assert!(named.ends_with(&format!(" {folder}\\")), "expected {folder} for {name} in {named:?}");
+        }
 
         // Multiple archives: "Extract here" + "Extract each to its own folder"
         let multi = drop_extract_labels(&[PathBuf::from("a.zip"), PathBuf::from("b.7z")], &dir);
