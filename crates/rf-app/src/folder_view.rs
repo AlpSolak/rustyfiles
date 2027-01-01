@@ -567,6 +567,11 @@ struct GridCellCtx {
     heat_now: Option<i64>,
     /// A screen reader is connected: only then do the cells make what it announces after the name (see `a11y_item_description`).
     a11y: bool,
+    /// A cut is pending this frame: `cut_marks::any` asked once for the whole frame (its own doc says once per frame), not per tile.
+    cut_any: bool,
+    /// The selected tile's fill this frame (`theme::selected_item` read once, not per selected tile).
+    selected_fill: Hsla,
+    single_click: bool,
 }
 
 /// The shaded box behind every other line of the List with Settings → "Alternating row colors", as high as the tiles of the line.
@@ -1400,18 +1405,128 @@ fn header_col_ix(key: ColKey) -> usize {
     }
 }
 
-/// Cells (or header cells) in the order of `order`, `props` being the property columns' in their own order; a column without a cell
-/// here (switched off, or not shown here) is skipped.
-fn in_col_order(order: &[ColPlace], cells: Vec<(ColKey, AnyElement)>, props: Vec<AnyElement>) -> Vec<AnyElement> {
-    let mut out = Vec::with_capacity(cells.len() + props.len());
-    let props = props.into_iter().enumerate().map(|(i, c)| (ColPlace::Prop(i), c));
-    let mut cells: Vec<(ColPlace, AnyElement)> = cells.into_iter().map(|(k, c)| (ColPlace::Fixed(k), c)).chain(props).collect();
+/// Cells (or header cells) in the order of `order`; a column without a cell here (switched off, or not shown here) is skipped, and a
+/// cell whose column is not in `order` is dropped. The cells are permuted in the vec they went in in, its room reused, so ordering a
+/// Details row allocates nothing. More cells than the stack arrays hold (property columns past the built-ins by the dozen) take a fresh
+/// vec, as this always did.
+fn in_col_order<T>(order: &[ColPlace], mut cells: Vec<(ColPlace, T)>) -> Vec<(ColPlace, T)> {
+    const STACK: usize = 32;
+    if cells.len() > STACK {
+        let mut out = Vec::with_capacity(cells.len());
+        for k in order {
+            if let Some(i) = cells.iter().position(|(c, _)| c == k) {
+                out.push(cells.swap_remove(i));
+            }
+        }
+        return out;
+    }
+    // `src[t]` is the cell that belongs at `t`, picked as this always picked them: for each column of `order`, the first remaining
+    // cell of that column, the last remaining cell taking its place among the rest (the old `swap_remove`). The cells no column took
+    // follow, dropped by the truncate below.
+    let n = cells.len();
+    let mut src = [0u8; STACK];
+    let mut rest = [0u8; STACK];
+    for (i, r) in rest.iter_mut().enumerate().take(n) {
+        *r = i as u8;
+    }
+    let mut left = n;
+    let mut m = 0;
     for k in order {
-        if let Some(i) = cells.iter().position(|(c, _)| c == k) {
-            out.push(cells.swap_remove(i).1);
+        if let Some(p) = (0..left).find(|&p| cells[rest[p] as usize].0 == *k) {
+            src[m] = rest[p];
+            m += 1;
+            left -= 1;
+            rest[p] = rest[left];
         }
     }
-    out
+    let matched = m;
+    for &r in &rest[..left] {
+        src[m] = r;
+        m += 1;
+    }
+    // gather in place, one cycle of `src` at a time: swapping the cycle's first cell with each later one, last to first, rotates the
+    // cycle into place
+    let mut done = 0u32;
+    for t in 0..n {
+        if done & (1 << t) != 0 || src[t] as usize == t {
+            done |= 1 << t;
+            continue;
+        }
+        let mut cyc = [0u8; STACK];
+        let mut len = 0;
+        let mut at = t;
+        while done & (1 << at) == 0 {
+            done |= 1 << at;
+            cyc[len] = at as u8;
+            len += 1;
+            at = src[at] as usize;
+        }
+        for j in (1..len).rev() {
+            cells.swap(cyc[0] as usize, cyc[j] as usize);
+        }
+    }
+    cells.truncate(matched);
+    cells
+}
+
+#[cfg(test)]
+mod in_col_order_tests {
+    use super::{ColKey, ColPlace, in_col_order};
+    use ColPlace::{Fixed, Prop};
+
+    #[test]
+    fn shuffled_fixed_and_property_cells_come_out_in_column_order() {
+        // the columns dragged into a shuffled order, property columns among them; Tags has a cell but no place in the order, and a
+        // column of the order with no cell (switched off) is skipped
+        let order = [Prop(1), Fixed(ColKey::Size), Fixed(ColKey::Duration), Fixed(ColKey::Modified), Prop(0), Fixed(ColKey::Kind)];
+        let cells = vec![(Fixed(ColKey::Kind), "kind"), (Prop(0), "p0"), (Fixed(ColKey::Modified), "mod"), (Fixed(ColKey::Tags), "tags"), (Prop(1), "p1"), (Fixed(ColKey::Size), "size")];
+        let room = cells.as_ptr();
+        let out = in_col_order(&order, cells);
+        assert_eq!(out, [(Prop(1), "p1"), (Fixed(ColKey::Size), "size"), (Fixed(ColKey::Modified), "mod"), (Prop(0), "p0"), (Fixed(ColKey::Kind), "kind")]);
+        assert_eq!(out.as_ptr(), room, "the row's own vec is reused, not a fresh one");
+    }
+
+    #[test]
+    fn a_repeated_column_takes_the_next_cell_and_an_unrepeated_one_only_the_first() {
+        let cells = vec![(Fixed(ColKey::Size), "a"), (Fixed(ColKey::Size), "b")];
+        assert_eq!(in_col_order(&[Fixed(ColKey::Size)], cells), [(Fixed(ColKey::Size), "a")]);
+        let cells = vec![(Fixed(ColKey::Size), "a"), (Fixed(ColKey::Size), "b")];
+        assert_eq!(in_col_order(&[Fixed(ColKey::Size), Fixed(ColKey::Size)], cells), [(Fixed(ColKey::Size), "a"), (Fixed(ColKey::Size), "b")]);
+    }
+
+    #[test]
+    fn more_property_columns_than_the_stack_holds_still_order() {
+        let order: Vec<ColPlace> = (0..40).rev().map(Prop).collect();
+        let cells: Vec<(ColPlace, usize)> = (0..40).map(|i| (Prop(i), i)).collect();
+        let out = in_col_order(&order, cells);
+        assert_eq!(out.iter().map(|(_, i)| *i).collect::<Vec<_>>(), (0..40).rev().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn every_shuffle_matches_taking_the_cells_one_column_at_a_time() {
+        // the old way, as the reference: for each column of the order, take its first remaining cell
+        fn naive(order: &[ColPlace], mut cells: Vec<(ColPlace, usize)>) -> Vec<(ColPlace, usize)> {
+            let mut out = Vec::new();
+            for k in order {
+                if let Some(i) = cells.iter().position(|(c, _)| c == k) {
+                    out.push(cells.swap_remove(i));
+                }
+            }
+            out
+        }
+        let places = [Fixed(ColKey::Tags), Fixed(ColKey::Modified), Fixed(ColKey::Kind), Fixed(ColKey::Size), Prop(0), Prop(1), Prop(2)];
+        let mut seed = 0x2545_f491u32;
+        let mut next = move || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 16) as usize
+        };
+        for _ in 0..500 {
+            // shuffled orders and cells, with repeats and gaps on both sides
+            let order: Vec<ColPlace> = (0..next() % 10).map(|_| places[next() % places.len()]).collect();
+            let cells: Vec<(ColPlace, usize)> = (0..next() % 10).map(|i| (places[next() % places.len()], i)).collect();
+            assert_eq!(in_col_order(&order, cells.clone()), naive(&order, cells), "order {order:?}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3886,6 +4001,11 @@ impl FolderView {
         // Settings › "Colour file names by type" (issue 2324)
         let name_colors = crate::themes::name_colors(cx.global::<crate::settings::Settings>().file_type_colors, p.dark);
         let compare_marks = self.compare_marks(cx);
+        // asked once for the frame, not per row: a pending cut (a mutex, and the clipboard's sequence number while one is pending),
+        // the selected row's fill, and the single-click setting
+        let cut_any = crate::cut_marks::any();
+        let selected_fill = theme::selected_item(&p, cx);
+        let single_click = cx.global::<crate::settings::Settings>().single_click;
         // (what a screen reader says after a name is made only while one is connected: it is a clock read and four strings a row)
         let a11y = window.is_a11y_active();
         let mut out = Vec::with_capacity(range.len());
@@ -3899,7 +4019,7 @@ impl FolderView {
             let sync_mark = sync_box(self.sync_icons(ei, vi, false, true, &p, cx));
             let e = &self.entries[ei as usize];
             let is_dir = e.is_dir();
-            let dim = e.is_hidden() || e.is_cloud_placeholder() || (crate::cut_marks::any() && self.path_of(ei).is_some_and(|p| crate::cut_marks::is_cut(&p)));
+            let dim = e.is_hidden() || e.is_cloud_placeholder() || (cut_any && self.path_of(ei).is_some_and(|p| crate::cut_marks::is_cut(&p)));
             // the rename box, as in the Details rows (issue 319: the columns drew none, so F2 seemed to do nothing while the keys
             // went to a box that was not on the screen)
             let rename_input = self.renaming.as_ref().filter(|(i, _)| *i == ei).map(|(_, inp)| inp.clone());
@@ -3954,8 +4074,8 @@ impl FolderView {
                     .rounded(theme::RADIUS_SM)
                     .text_size(list_text)
                     .relative()
-                    .when(hand_cursor(cx.global::<crate::settings::Settings>().single_click, is_dir), |d| d.cursor_pointer())
-                    .when(selected, |d| d.bg(theme::selected_item(&p, cx)).child(theme::selection_pill(&p)))
+                    .when(hand_cursor(single_click, is_dir), |d| d.cursor_pointer())
+                    .when(selected, |d| d.bg(selected_fill).child(theme::selection_pill(&p)))
                     // Settings → "Alternating row colors", as in Details
                     .when(!selected && alternating && vi % 2 == 1, |d| d.bg(p.stripe()))
                     .when(go_on && vi + 1 == self.visible.len(), |d| d.child(stripes_below(&p, vi % 2 == 1, 0.)))
@@ -8186,9 +8306,10 @@ impl FolderView {
         let width = if view.size.width > px(1.) { f32::from(view.size.width) } else { f32::from(self.content_width) };
         let first = self.list_cols.partition_point(|&(x, w)| x + w < off);
         let last = self.list_cols.partition_point(|&(x, _)| x <= off + width);
+        let p = Palette::for_window(window);
         let mut g = GridCellCtx {
             hover_select: cx.global::<crate::settings::Settings>().select_on_hover,
-            p: Palette::for_window(window),
+            p,
             tile_w: px(LIST_COL_MIN),
             row_h,
             thumb_px: picture_px(self.grid_thumb_px(), px(20.), window.scale_factor()),
@@ -8196,10 +8317,13 @@ impl FolderView {
             visual_px: px(20.),
             ext,
             renamed: self.renamed.clone(),
-            hover: Palette::for_window(window).hover,
+            hover: p.hover,
             compare_marks: self.compare_marks(cx),
             heat_now: self.tints_by_age(cx.global::<crate::settings::Settings>()).then(now_ms),
             a11y: window.is_a11y_active(),
+            cut_any: crate::cut_marks::any(),
+            selected_fill: theme::selected_item(&p, cx),
+            single_click: cx.global::<crate::settings::Settings>().single_click,
         };
         // Settings → "Alternating row colors": every other line across all the columns, under them, from the left padding to the
         // last column's end or the view's right edge
@@ -8486,6 +8610,9 @@ impl FolderView {
             compare_marks: self.compare_marks(cx),
             heat_now: self.tints_by_age(cx.global::<crate::settings::Settings>()).then(now_ms),
             a11y: window.is_a11y_active(),
+            cut_any: crate::cut_marks::any(),
+            selected_fill: theme::selected_item(&p, cx),
+            single_click: cx.global::<crate::settings::Settings>().single_click,
         };
         for u in range {
             if u >= layout.total {
@@ -8565,7 +8692,7 @@ impl FolderView {
         let mut out = Vec::with_capacity(range.len());
         let (_, slice_h) = self.grid_slices();
         let compare_marks = self.compare_marks(cx);
-        let mut g = GridCellCtx { hover_select, p, tile_w, row_h, thumb_px, style, visual_px, ext, renamed, hover: p.hover, compare_marks, heat_now: self.tints_by_age(cx.global::<crate::settings::Settings>()).then(now_ms), a11y: window.is_a11y_active() };
+        let mut g = GridCellCtx { hover_select, p, tile_w, row_h, thumb_px, style, visual_px, ext, renamed, hover: p.hover, compare_marks, heat_now: self.tints_by_age(cx.global::<crate::settings::Settings>()).then(now_ms), a11y: window.is_a11y_active(), cut_any: crate::cut_marks::any(), selected_fill: theme::selected_item(&p, cx), single_click: cx.global::<crate::settings::Settings>().single_click };
         // the row of tiles (by its first tile) that the lines above have drawn already
         let mut drawn = None;
         let go_on = style == GridStyle::List && stripes_go_on(cx);
@@ -8639,7 +8766,7 @@ impl FolderView {
         let parent = self.parent_of(ei);
         let cat = parent.map_or_else(|| icons::category(e), |d| self.images.update(cx, |c, cx| c.entry_category(d, e, cx)));
         // (hidden, a cloud file not on this PC, or cut: issue 201)
-        let dim = e.is_hidden() || e.is_cloud_placeholder() || (crate::cut_marks::any() && self.path_of(ei).is_some_and(|p| crate::cut_marks::is_cut(&p)));
+        let dim = e.is_hidden() || e.is_cloud_placeholder() || (g.cut_any && self.path_of(ei).is_some_and(|p| crate::cut_marks::is_cut(&p)));
         // Settings → "Show thumbnails" off (or, for the List layout alone, its "in the List layout too"): the file type's icon
         // instead of a preview
         let thumbs_on = {
@@ -8700,7 +8827,7 @@ impl FolderView {
         // folder kept in the cloud looked washed out beside the downloaded ones. Hidden and cut files still fade, and so does an
         // online-only file of a type that has no picture (`has_cloud_thumbnail`).
         let dim = dim
-            && !(!placeholder && (icons::has_cloud_thumbnail(e) || icons::has_cached_thumbnail(e)) && !e.is_hidden() && !(crate::cut_marks::any() && self.path_of(ei).is_some_and(|p| crate::cut_marks::is_cut(&p))));
+            && !(!placeholder && (icons::has_cloud_thumbnail(e) || icons::has_cached_thumbnail(e)) && !e.is_hidden() && !(g.cut_any && self.path_of(ei).is_some_and(|p| crate::cut_marks::is_cut(&p))));
         // The Photos layout draws a picture at its row's own size, not in a square box (`photo_cell`).
         if style == GridStyle::Photos && !e.is_dir() && matches!(cat, Category::Image | Category::Video) {
             return Some(self.photo_cell(vi, ei, part, thumb, placeholder, cat, dim, g, cx));
@@ -9159,7 +9286,7 @@ impl FolderView {
             // (the picture hides the cell's own fill: the selection is drawn over it, never more opaque than a theme's own accent wash.
             // WHY: a theme may set `selection` to a solid colour (theme.toml), fine under a row's text, but laid over a picture it hid
             // the picture: the selected one drew as an empty box, Discord thread 1584598267558232173)
-            .when(selected && !renaming_here, |d| d.child(div().absolute().inset_0().rounded(px(4.)).border_2().border_color(p.accent).bg(photo_wash(theme::selected_item(&p, cx)))))
+            .when(selected && !renaming_here, |d| d.child(div().absolute().inset_0().rounded(px(4.)).border_2().border_color(p.accent).bg(photo_wash(g.selected_fill))))
             .when_some(sync_mark, |d, mark| {
                 d.child(mark.absolute().right(px(6.)).bottom(px(6.)).size(px(22.)).rounded_full().bg(gpui::black().opacity(0.8)).justify_center())
             })
@@ -9190,7 +9317,7 @@ impl FolderView {
     /// What every tile of the grid shares once its inside is made (`base`): its box, selection look, mouse and drag handling.
     #[allow(clippy::too_many_arguments)]
     fn finish_cell(&self, base: Div, vi: usize, ei: u32, part: Option<usize>, g: &GridCellCtx, corner_check: Option<Stateful<Div>>, mark_in_corner: bool, renaming_here: bool, a11y: (String, Option<String>), cx: &mut Context<Self>) -> Stateful<Div> {
-        let GridCellCtx { hover_select, p, tile_w, row_h, hover, .. } = *g;
+        let GridCellCtx { hover_select, p, tile_w, row_h, hover, selected_fill, single_click, .. } = *g;
         let e = &self.entries[ei as usize];
         let selected = self.selected.contains(&ei);
         let is_cursor = self.cursor == Some(vi);
@@ -9206,7 +9333,7 @@ impl FolderView {
             .aria_selected(selected)
             .when(is_cursor, |d| d.aria_active_descendant())
             .group("cellgrp")
-            .when(hand_cursor(cx.global::<crate::settings::Settings>().single_click, e.is_dir()), |d| d.cursor_pointer())
+            .when(hand_cursor(single_click, e.is_dir()), |d| d.cursor_pointer())
             .w(tile_w)
             .h(row_h - px(4.))
             .when_some(corner_check, |d, c| d.relative().child(div().absolute().top(px(5.)).left(px(5.)).child(c)))
@@ -9214,8 +9341,8 @@ impl FolderView {
             .rounded(theme::RADIUS)
             // tiles: quiet fill + a thin accent outline (a pill would read as a crop)
             // (while it is renamed the text box's frame is the only one: two frames, one inside the other, discussion 610)
-            .when(selected && !renaming_here, |d| d.bg(theme::selected_item(&p, cx)).border_1().border_color(p.selection_border))
-            .when(selected && renaming_here, |d| d.bg(theme::selected_item(&p, cx)).border_1().border_color(transparent_black()))
+            .when(selected && !renaming_here, |d| d.bg(selected_fill).border_1().border_color(p.selection_border))
+            .when(selected && renaming_here, |d| d.bg(selected_fill).border_1().border_color(transparent_black()))
             .when(!selected, |d| d.border_1().border_color(transparent_black()))
             // the keyboard cursor during a Ctrl+arrow walk: an inner accent ring, and a stronger accent wash on a selected item (see
             // `focus_ring`); laid inside the tile, so nothing in it moves
@@ -12598,7 +12725,7 @@ impl FolderView {
                     cells.push((ColKey::Duration, self.duration_header(w[DURATION_COL], p, cx).child(handle(DURATION_COL, cx))));
                 }
                 let accent = p.accent;
-                let grips: Vec<(ColKey, AnyElement)> = cells
+                let grips: Vec<(ColPlace, AnyElement)> = cells
                     .iter()
                     .map(|(key, _)| {
                         let (ix, width) = match *key {
@@ -12609,23 +12736,26 @@ impl FolderView {
                             }
                         };
                         let place = div().h_full().w(px(width)).flex_shrink_0().relative();
-                        (*key, place.when(cut != Some(ix), |d| d.child(crate::rtl::past_trailing_edge(grip(ix, cx), GRIP_W, gpui::layout_rtl()))).into_any_element())
+                        (ColPlace::Fixed(*key), place.when(cut != Some(ix), |d| d.child(crate::rtl::past_trailing_edge(grip(ix, cx), GRIP_W, gpui::layout_rtl()))).into_any_element())
                     })
                     .collect();
-                let cells: Vec<(ColKey, AnyElement)> = cells
+                let cells: Vec<(ColPlace, AnyElement)> = cells
                     .into_iter()
                     .map(|(key, cell)| {
                         let cell = cell
                             .on_drag(ColumnMove(ColPlace::Fixed(key)), |_, _, _, cx| cx.new(|_| ColumnGhost))
                             .drag_over::<ColumnMove>(move |s, _, _, _| s.border_l_2().border_color(accent))
                             .on_drop(cx.listener(move |this, m: &ColumnMove, _, cx| this.move_column(m.0, ColPlace::Fixed(key), cx)));
-                        (key, cell.into_any_element())
+                        (ColPlace::Fixed(key), cell.into_any_element())
                     })
                     .collect();
-                let props = self.props_header_cells(p, cx);
+                let mut cells = cells;
+                cells.extend(self.props_header_cells(p, cx).into_iter().enumerate().map(|(i, c)| (ColPlace::Prop(i), c)));
                 let places = self.col_places(cx);
-                let mut out = in_col_order(&places, cells, props);
-                let grips = in_col_order(&places, grips, self.props_header_grips(cx));
+                let mut out: Vec<AnyElement> = in_col_order(&places, cells).into_iter().map(|(_, c)| c).collect();
+                let mut grips = grips;
+                grips.extend(self.props_header_grips(cx).into_iter().enumerate().map(|(i, c)| (ColPlace::Prop(i), c)));
+                let grips: Vec<AnyElement> = in_col_order(&places, grips).into_iter().map(|(_, c)| c).collect();
                 out.push(h_flex().absolute().top_0().left_0().h_full().children(grips).into_any_element());
                 out
             }))
@@ -12945,6 +13075,11 @@ impl FolderView {
         let measurable = self.location().path().is_none_or(crate::archive_view::folder_has_size);
         let folder_sizes = self.folder_sizes_here(cx) || prefs.folder_sizes_everything;
         let on_disk = prefs.folder_size_on_disk;
+        // asked once for the frame, not per row: the Explorer look (twice a row before), a pending cut (a mutex, and the clipboard's
+        // sequence number while one is pending), and the selected row's fill
+        let explorer_theme = prefs.windows_file_explorer_theme;
+        let cut_any = crate::cut_marks::any();
+        let selected_fill = theme::selected_item(&p, cx);
         let vis = self.visible_cols(cx);
         let show_date = vis.modified;
         let age_now = vis.modified_age.then(now_ms);
@@ -13035,7 +13170,7 @@ impl FolderView {
             let sel_below = selected && display_row_selected(&self.rows, &self.visible, &self.selected, grouped, r + 1);
             let is_cursor = self.cursor == Some(vi);
             // (hidden, a cloud file not on this PC, or cut: issue 201)
-            let dim = e.is_hidden() || e.is_cloud_placeholder() || (crate::cut_marks::any() && self.path_of(ei).is_some_and(|p| crate::cut_marks::is_cut(&p)));
+            let dim = e.is_hidden() || e.is_cloud_placeholder() || (cut_any && self.path_of(ei).is_some_and(|p| crate::cut_marks::is_cut(&p)));
             let name: SharedString = crate::rtl::display_text(&self.row_label(e, ext, renamed.as_ref())).into();
             let picture = self.row_picture(&row_icons, ei, Some(ei as usize), cx);
             let overlay = self.overlay_of(ei, row_icons.side, cx);
@@ -13214,7 +13349,7 @@ impl FolderView {
                 .text_size(list_text)
                 .relative()
                 .when(!names_only && hand, |d| d.cursor_pointer())
-                .when(selected, |d| d.bg(theme::selected_item(&p, cx)).child(theme::selection_pill_joined(&p, sel_above, sel_below)))
+                .when(selected, |d| d.bg(selected_fill).child(theme::selection_pill_joined(&p, sel_above, sel_below)))
                 // Settings → "Alternating row colors": by the visible index, which counts the rows as they are drawn (folded groups'
                 // rows are not in it), so the shading does not move when the list scrolls
                 // (any hovered row takes the stripe's hover: the plain hover was the stripe's own shade, a hovered plain row looked
@@ -13285,8 +13420,8 @@ impl FolderView {
                             Some(w) => d.w(px(w)).flex_shrink_0(),
                             None => d.flex_1().min_w(px(180.)),
                         })
-                        .when(cx.global::<crate::settings::Settings>().windows_file_explorer_theme, |d| d.pl(px(22.)).pr_2().gap_1p5())
-                        .when(!cx.global::<crate::settings::Settings>().windows_file_explorer_theme, |d| d.px_2().gap_2())
+                        .when(explorer_theme, |d| d.pl(px(22.)).pr_2().gap_1p5())
+                        .when(!explorer_theme, |d| d.px_2().gap_2())
                         .items_center()
                         .overflow_hidden()
                         .when(grid_lines.columns(), |d| d.relative().child(column_line(&p)))
@@ -13331,11 +13466,11 @@ impl FolderView {
                 .child(div().h_full().flex().items_center().flex_shrink(1.).min_w_0().mr(px(-grow)).overflow_hidden().child(h_flex().h_full().items_center().flex_shrink_0().relative().left(px(-h_off - grow))
                 .children({
                     // in the order of the headers (dragged by the user)
-                    let mut cells: Vec<(ColKey, AnyElement)> = Vec::new();
-                    cells.extend(tag_cell.map(|c| (ColKey::Tags, c.into_any_element())));
-                    cells.extend(git_cell.map(|c| (ColKey::Git, c.into_any_element())));
-                    cells.extend(sync_cell.map(|c| (ColKey::Sync, c.into_any_element())));
-                    cells.extend(commit_cells);
+                    let mut cells: Vec<(ColPlace, AnyElement)> = Vec::with_capacity(col_places.len());
+                    cells.extend(tag_cell.map(|c| (ColPlace::Fixed(ColKey::Tags), c.into_any_element())));
+                    cells.extend(git_cell.map(|c| (ColPlace::Fixed(ColKey::Git), c.into_any_element())));
+                    cells.extend(sync_cell.map(|c| (ColPlace::Fixed(ColKey::Sync), c.into_any_element())));
+                    cells.extend(commit_cells.into_iter().map(|(k, c)| (ColPlace::Fixed(k), c)));
                     cells.extend(age_now.map(|now| {
                         // minutes rounded as Date modified's "22 min ago" is, so that the two agree
                         let changed = heat_time(e, crate::settings::heatmap_date());
@@ -13356,9 +13491,9 @@ impl FolderView {
                                 .child(div().min_w_0().whitespace_nowrap().overflow_hidden().text_ellipsis().child(file_age::label(m.round() as u64)))
                         });
                         let cell = h_flex().w(px(cw[AGE_COL])).flex_shrink_0().px_2().items_center().justify_center().overflow_hidden().children(badge);
-                        (ColKey::ModifiedAge, cell.into_any_element())
+                        (ColPlace::Fixed(ColKey::ModifiedAge), cell.into_any_element())
                     }));
-                    cells.extend(show_date.then(|| (ColKey::Modified, {
+                    cells.extend(show_date.then(|| (ColPlace::Fixed(ColKey::Modified), {
                     div()
                         .w(px(cw[0]))
                         .flex_shrink_0()
@@ -13371,7 +13506,7 @@ impl FolderView {
                         .child(Self::held_text(format::datetime(e.modified_ms), cx))
                         .into_any_element()
                     })));
-                    cells.extend(show_created.then(|| (ColKey::Created, {
+                    cells.extend(show_created.then(|| (ColPlace::Fixed(ColKey::Created), {
                     div()
                         .w(px(cw[1]))
                         .flex_shrink_0()
@@ -13384,7 +13519,7 @@ impl FolderView {
                         .child(Self::held_text(format::datetime(e.created_ms), cx))
                         .into_any_element()
                     })));
-                    cells.extend(show_type.then(|| (ColKey::Kind,
+                    cells.extend(show_type.then(|| (ColPlace::Fixed(ColKey::Kind),
                     div()
                         .w(type_w)
                         .flex_shrink_0()
@@ -13427,16 +13562,13 @@ impl FolderView {
                             cell.text_color(p.text_secondary).text_ellipsis().child(Self::held_text(text, cx))
                         }
                     };
-                    cells.push((ColKey::Size, cell.into_any_element()));
+                    cells.push((ColPlace::Fixed(ColKey::Size), cell.into_any_element()));
                     }
-                    cells.extend(show_duration.then(|| (ColKey::Duration, self.duration_cell(ei, cw[DURATION_COL], &p, cx))));
-                    let cells = in_col_order(&col_places, cells, prop_cells);
+                    cells.extend(show_duration.then(|| (ColPlace::Fixed(ColKey::Duration), self.duration_cell(ei, cw[DURATION_COL], &p, cx))));
+                    cells.extend(prop_cells.into_iter().enumerate().map(|(i, c)| (ColPlace::Prop(i), c)));
+                    let cells = in_col_order(&col_places, cells);
                     // (a box around each cell only where there is a line to draw)
-                    if grid_lines.columns() {
-                        cells.into_iter().map(|c| h_flex().h_full().flex_shrink_0().relative().child(c).child(column_line(&p)).into_any_element()).collect()
-                    } else {
-                        cells
-                    }
+                    cells.into_iter().map(|(_, c)| if grid_lines.columns() { h_flex().h_full().flex_shrink_0().relative().child(c).child(column_line(&p)).into_any_element() } else { c })
                 })))
                 // laid over the row, so that it takes no room and the row's height stays as it is (issue 3063)
                 .when(grid_lines.rows(), |d| d.child(div().absolute().bottom_0().left_0().right_0().h(px(1.)).bg(p.divider)))
