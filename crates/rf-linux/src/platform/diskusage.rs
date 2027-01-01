@@ -168,10 +168,10 @@ impl Build<'_> {
             if unsafe { libc::fstatat(fd, (*ent).d_name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
                 continue;
             }
-            if libc::S_ISLNK(st.st_mode) {
+            if st.st_mode & libc::S_IFMT == libc::S_IFLNK {
                 continue;
             }
-            let is_dir = libc::S_ISDIR(st.st_mode);
+            let is_dir = st.st_mode & libc::S_IFMT == libc::S_IFDIR;
             if is_dir && st.st_dev != self.dev {
                 // another file system mounted here
                 continue;
