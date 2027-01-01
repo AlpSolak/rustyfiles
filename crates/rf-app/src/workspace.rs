@@ -2453,6 +2453,7 @@ pub(crate) fn hide_all_windows(cx: &mut App) {
 }
 
 pub fn save_all_sessions(cx: &mut App) {
+    crate::restart_windows::remember_session(cx);
     let list = cx.try_global::<OpenWorkspaces>().map(|g| g.0.clone()).unwrap_or_default();
     for (handle, ws) in list {
         let Some(ws) = ws.upgrade() else { continue };
