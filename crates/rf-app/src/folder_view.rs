@@ -14044,6 +14044,17 @@ impl FolderView {
                                         }
                                     });
                                 }
+                                // a context menu of the list closes when the list is scrolled under it, as in File Explorer (issue 8843: a
+                                // menu in a window of its own never heard the wheel; one drawn inside the window already closed)
+                                window.on_mouse_event(move |ev: &ScrollEvent, phase, window, cx| {
+                                    if phase != DispatchPhase::Capture || !list.should_handle_scroll(window) {
+                                        return;
+                                    }
+                                    let d = ev.delta.pixel_delta(window.line_height());
+                                    if d.x != px(0.) || d.y != px(0.) {
+                                        crate::fluent_menu::close_scrolled_under(window, cx);
+                                    }
+                                });
                                 // Shift and the wheel, or a sideways wheel (a touchpad): the Details columns after Name scroll sideways
                                 // (issues 342, 372), when there is somewhere to go
                                 let side = me.clone();
