@@ -1656,13 +1656,21 @@ fn compute_view(entries: &[Entry], filter: &Filter, sort: SortSpec, then: SortTh
 /// `sort_ext`). Without the ranks the view is sorted by name and says so in its `spec` (it is
 /// then not taken for the view of the wanted sort).
 fn compute_view_ranked(entries: &[Entry], filter: &Filter, sort: SortSpec, then: SortThen, group: GroupBy, extra: Extra, ranks: Option<&[u32]>) -> View {
+    let (sorted, sort) = sorted_indices(entries, sort, then, ranks);
+    view_from_sorted(entries, sorted, filter, sort, then, group, extra)
+}
+
+/// Every entry in sort order, with the sort that order really is: a sort by tag or path without its
+/// ranks falls back to name, and the order must not be taken for the wanted sort (it is cached under
+/// the sort it is given back with).
+fn sorted_indices(entries: &[Entry], sort: SortSpec, then: SortThen, ranks: Option<&[u32]>) -> (Arc<Vec<u32>>, SortSpec) {
     let mut all: Vec<u32> = (0..entries.len() as u32).collect();
     let sort = if sort.key.needs_ranks() && ranks.is_none() { SortSpec { key: SortKey::Name, ..sort } } else { sort };
     match ranks {
         Some(r) => sort.sort_indices_ranked(entries, r, &mut all),
         None => sort.sort_indices_then(&then, entries, &mut all),
     }
-    view_from_sorted(entries, Arc::new(all), filter, sort, then, group, extra)
+    (Arc::new(all), sort)
 }
 
 /// A folder's entries after the watcher's changes (see `apply_patch`).
@@ -6427,29 +6435,28 @@ impl FolderView {
                 }
             };
             let extra: Extra = if group.needs_extra() { Some(&key) } else { None };
-            let view = match &self.sorted_cache {
+            // The order first, then one filter and grouping pass over it. The tag and picker test is
+            // part of that pass: making a whole view and then making it again with the test kept only
+            // the order of the first, and grouped every entry the test was about to drop as well.
+            let (sorted, sort) = match &self.sorted_cache {
                 // the same entries in the same order: only the filter or grouping changed
-                Some((sort, generation, sorted)) if *sort == self.sort && *generation == self.entries_gen && sorted.len() == self.entries.len() => {
-                    view_from_sorted(&self.entries, sorted.clone(), &self.filter, self.sort, self.sort_then, self.group, extra)
-                }
+                Some((sort, generation, sorted)) if *sort == self.sort && *generation == self.entries_gen && sorted.len() == self.entries.len() => (sorted.clone(), self.sort),
                 _ => {
-                    // (ranks for a sort by tag or path; None for every other key)
+                    // (ranks for a sort by tag or path; None for every other key. Without them the
+                    // order is by name, and `sort` says so, so it is not cached as the wanted sort)
                     let ranks = self.sortx_ranks();
-                    compute_view_ranked(&self.entries, &self.filter, self.sort, self.sort_then, self.group, extra, ranks.as_deref().map(|r| r.as_slice()))
+                    sorted_indices(&self.entries, self.sort, self.sort_then, ranks.as_deref().map(|r| r.as_slice()))
                 }
             };
             let tagged = self.filter.picks.tagged_paths();
-            if tagged.is_some() || self.picker_links.active() {
-                let keep = |i: u32| {
-                    let e = &self.entries[i as usize];
-                    self.keeps_picker_link(i, e, &self.filter) && (e.is_dir() || tagged.is_none_or(|paths| {
-                        self.path_of(i).is_some_and(|p| paths.contains(&rf_core::navtree::norm(&p)) != self.filter.picks.without_tagged)
-                    }))
-                };
-                view_of_kept(&self.entries, view.sorted, Some(&keep), &self.filter, self.sort, self.sort_then, self.group, extra)
-            } else {
-                view
-            }
+            let keep = |i: u32| {
+                let e = &self.entries[i as usize];
+                self.keeps_picker_link(i, e, &self.filter) && (e.is_dir() || tagged.is_none_or(|paths| {
+                    self.path_of(i).is_some_and(|p| paths.contains(&rf_core::navtree::norm(&p)) != self.filter.picks.without_tagged)
+                }))
+            };
+            let keep: Option<&dyn Fn(u32) -> bool> = (tagged.is_some() || self.picker_links.active()).then_some(&keep);
+            view_of_kept(&self.entries, sorted, keep, &self.filter, sort, self.sort_then, self.group, extra)
         };
         self.install_view(view);
     }
@@ -15971,6 +15978,30 @@ mod tile_tests {
                 }
             }
         }
+    }
+
+    /// A sort by tag without its ranks is by name, and says so: the order is cached under the sort
+    /// the view reports, so reporting the tag sort would keep the name order as if it were the tag one.
+    /// The kept test and the grouping key run in the same pass, the key only for what is kept.
+    #[test]
+    fn a_rank_sort_without_its_ranks_says_it_fell_back_to_name() {
+        use super::{GroupBy, sorted_indices, view_of_kept};
+        use rf_core::{Entry, EntryKind, entry::Filter, sort::{SortKey, SortSpec}};
+        let entries: Vec<Entry> = ["b.txt", "a.txt", "c.txt"].iter().map(|n| Entry::new(n, EntryKind::File, 1, 0, 0, 0)).collect();
+        let wanted = SortSpec { key: SortKey::Tag, ..Default::default() };
+        let (sorted, sort) = sorted_indices(&entries, wanted, rf_core::SortThen::NONE, None);
+        assert_eq!(*sorted, [1, 0, 2], "by name until the ranks are in");
+        assert_eq!(sort, SortSpec { key: SortKey::Name, ..wanted }, "and the view says it is by name");
+        let asked = std::cell::Cell::new(0);
+        let key = |i: u32| {
+            asked.set(asked.get() + 1);
+            (i, format!("folder {i}"))
+        };
+        let keep = |i: u32| i != 0;
+        let view = view_of_kept(&entries, sorted, Some(&keep), &Filter::default(), sort, rf_core::SortThen::NONE, GroupBy::Folder, Some(&key));
+        assert_eq!(view.visible, [1, 2]);
+        assert_eq!(view.spec.1, sort);
+        assert_eq!(asked.get(), 2, "the grouping key is asked only for the entries that stay");
     }
 
     /// Shell items (a connected phone, issue 1084) sort, group and filter on all five entry keys, including Date created when the
