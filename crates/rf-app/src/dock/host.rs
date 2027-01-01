@@ -503,6 +503,12 @@ struct Dock {
     /// instead of being hidden with `ShowWindow` (empty when not parked). Windows 10 can bring an island's glass back black after a
     /// hide and show; a window that was never hidden keeps its glass. Only used while the glass is drawn from the capture.
     parked: Vec<(isize, Rect)>,
+    /// Counts queued visibility updates for this monitor so a delayed message-loop closure cannot show, raise, or hide its islands
+    /// after a newer update or window teardown.
+    visibility_gen: Rc<Cell<u64>>,
+    /// Remembers that a stopped slide still needs its islands moved back home if the visibility update that stopped it is superseded
+    /// before running.
+    home_pending: Rc<Cell<bool>>,
     /// Since when a full-screen program has been seen on this secondary monitor ([`settled_fullscreen`]).
     fullscreen_since: Option<Instant>,
     /// The dock was brought up over a full-screen program for the Start panel ([`peek_over_fullscreen`]): until then it stays up
@@ -1674,6 +1680,24 @@ fn parked_rect(r: Rect, edge: DockEdge) -> Rect {
 }
 
 /// Shows or hides the islands of one dock (a full-screen application is in front on its monitor, or left it).
+fn next_gen(counter: &Cell<u64>) -> u64 {
+    let next = counter.get().wrapping_add(1);
+    counter.set(next);
+    next
+}
+
+fn is_current_gen(queued: u64, current: u64) -> bool {
+    queued == current
+}
+
+fn next_home_pending(was_pending: bool, leaving: bool, stopped_slide: bool) -> bool {
+    if leaving {
+        false
+    } else {
+        was_pending || stopped_slide
+    }
+}
+
 fn apply_visibility(mon: MonId, cx: &mut App) {
     // A slide that takes the dock away is left to run: it hides the islands at its end anyway. Stopped here, the dock vanished in the
     // middle of its slide whenever a full-screen program came in front during it: the Windows key that put the Start panel away over
@@ -1719,8 +1743,13 @@ fn apply_visibility(mon: MonId, cx: &mut App) {
         log::info!("dock: {} on {}: full screen {for_fullscreen}, auto-hidden {} {seen}", if visible { "shown" } else { "hidden" }, dock.name.as_deref().unwrap_or("the main monitor"), dock.tucked);
     }
     // (a slide left to run hides and puts back the islands itself)
+    let vis_gen_cell = dock.visibility_gen.clone();
+    let vis_gen = next_gen(&vis_gen_cell);
+    let home_pending = dock.home_pending.clone();
+    home_pending.set(next_home_pending(home_pending.get(), leaving, stopped == Some(true)));
+    let already_parked = !dock.parked.is_empty();
     let islands: Vec<(isize, Rc<RefCell<IslandGlass>>)> = if leaving { Vec::new() } else { dock.placed.iter().map(|p| (p.hwnd, p.glass.clone())).collect() };
-    let home: Vec<(isize, Rect)> = if stopped == Some(true) { island_windows(dock) } else { Vec::new() };
+    let home: Vec<(isize, Rect)> = if home_pending.get() && !already_parked && !leaving { island_windows(dock) } else { Vec::new() };
     let panel_here = host.active_dock().id == mon;
     // Full-screen parking (issue 3200, Windows 10): hiding an island with ShowWindow and showing it again after the full-screen
     // program leaves can leave its glass backdrop black (the reopened Desktop Duplication capture presents a broken picture, and
@@ -1728,7 +1757,6 @@ fn apply_visibility(mon: MonId, cx: &mut App) {
     // virtual screen while the program is in front, then put them back at their home rectangles. Only when the glass is drawn from
     // the capture: with the plain fill or Performance mode hiding works and costs nothing. Off every monitor the glass engine counts
     // a window as not seen (rf-glass `measure`), so its capture still closes after the grace and a game does not pay for them.
-    let already_parked = !dock.parked.is_empty();
     let edge = host.prefs.position;
     let glass_drawn = !host.effective_plain() && crate::settings::glass_available();
     // (Windows 10 only for now: it was tried there and nowhere else)
@@ -1752,7 +1780,11 @@ fn apply_visibility(mon: MonId, cx: &mut App) {
         (Vec::new(), Vec::new())
     };
     let restored = !coming_back.is_empty();
+    let clears_home = !park_move.is_empty() || !coming_back.is_empty() || !home.is_empty();
     on_message_loop(cx, move || {
+        if !is_current_gen(vis_gen, vis_gen_cell.get()) {
+            return;
+        }
         // (hidden before they are put back: a slide away stopped by a full-screen program moved the islands back while they were
         // still shown, and the dock flashed up at its place for a frame before it went (issue 2718))
         if !visible && park_move.is_empty() && !already_parked {
@@ -1775,6 +1807,9 @@ fn apply_visibility(mon: MonId, cx: &mut App) {
             } else {
                 island::set_visible(h, false);
             }
+        }
+        if clears_home {
+            home_pending.set(false);
         }
         if !visible {
             // Also clear any opening cloak after parking off-screen or hiding a formerly parked island (#3394).
@@ -2554,6 +2589,8 @@ fn open_dock(d: &monitors::Display, cx: &mut App) {
         left_pins: 0,
         fullscreen: rf_win::dock::fullscreen::on_monitor(d.info.rect),
         parked: Vec::new(),
+        visibility_gen: Rc::new(Cell::new(0)),
+        home_pending: Rc::new(Cell::new(false)),
         fullscreen_since: None,
         peek_until: None,
         tucked: false,
@@ -2643,6 +2680,8 @@ fn close_dock(name: &str, cx: &mut App) {
 }
 
 fn close_windows(dock: &mut Dock, cx: &mut App) {
+    next_gen(&dock.visibility_gen);
+    dock.home_pending.set(false);
     for p in dock.placed.drain(..) {
         p.glass.borrow_mut().release();
         let _ = p.handle.update(cx, |_, window, _| window.remove_window());
@@ -4240,6 +4279,8 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
         left_pins: 0,
         fullscreen: false,
         parked: Vec::new(),
+        visibility_gen: Rc::new(Cell::new(0)),
+        home_pending: Rc::new(Cell::new(false)),
         fullscreen_since: None,
         peek_until: None,
         tucked: false,
@@ -5471,5 +5512,32 @@ mod tests {
         assert_eq!(tone_watch_action(true, false), ToneWatchAct::Start, "starts when turned on");
         assert_eq!(tone_watch_action(true, true), ToneWatchAct::Keep, "keeps running while on");
         assert_eq!(tone_watch_action(false, true), ToneWatchAct::StopAndRevert, "stops and reverts when turned off");
+    }
+
+    #[test]
+    fn only_the_latest_visibility_update_runs_for_a_monitor() {
+        use std::cell::Cell;
+        use super::{is_current_gen, next_gen};
+
+        let counter = Cell::new(0);
+        let first = next_gen(&counter);
+        let second = next_gen(&counter);
+        assert!(!is_current_gen(first, counter.get()), "an older visibility update is skipped after a newer one");
+        assert!(is_current_gen(second, counter.get()), "the latest visibility update runs");
+
+        let wrapped = Cell::new(u64::MAX);
+        let after_wrap = next_gen(&wrapped);
+        assert_eq!(after_wrap, 0, "the generation counter wraps cleanly after u64::MAX");
+        assert!(is_current_gen(after_wrap, wrapped.get()), "the wrapped latest update still runs");
+    }
+
+    #[test]
+    fn stopped_slide_home_placement_survives_a_superseded_visibility_update() {
+        use super::next_home_pending;
+
+        assert!(next_home_pending(false, false, true), "stopping a slide records that islands must return home");
+        assert!(next_home_pending(true, false, false), "a newer non-leaving update keeps the pending home placement");
+        assert!(!next_home_pending(true, true, false), "a new tuck slide owns window positions and clears pending home");
+        assert!(!next_home_pending(false, false, false), "no home placement is queued when no slide was stopped");
     }
 }
