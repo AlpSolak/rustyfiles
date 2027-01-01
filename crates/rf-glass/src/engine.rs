@@ -705,6 +705,9 @@ struct Win {
     idle_since: Option<Instant>,
     /// When the window last drew from a backdrop it looked at (a window that is not in front draws at most `rest::BEHIND_FPS` times a second).
     last_draw: Option<Instant>,
+    /// What this window's backdrops take, and what one of every window takes together (`rest::cost_gap`).
+    cost: rest::Cost,
+    load: Duration,
 }
 
 impl Win {
@@ -738,6 +741,8 @@ impl Win {
             had_picture: false,
             idle_since: None,
             last_draw: None,
+            cost: rest::Cost::default(),
+            load: Duration::ZERO,
         }
     }
 
@@ -832,6 +837,15 @@ impl Win {
         self.shape_changed.is_some_and(|t| now.saturating_duration_since(t) < SHAPE_ACTIVE)
     }
 
+    /// How long a new backdrop still has to wait because the card is slow (`rest::cost_gap`); `None` when it does not. A window that
+    /// changed its size never waits: its picture would be stretched or cut meanwhile.
+    fn cost_wait(&self, now: Instant) -> Option<Duration> {
+        if !self.stale || self.geo.zip(self.presented).is_none_or(|(g, p)| (g.w, g.h) != (p.geo.w, p.geo.h)) {
+            return None;
+        }
+        rest::cost_gap(self.care, self.load).checked_sub(now.saturating_duration_since(self.last_draw?)).filter(|d| !d.is_zero())
+    }
+
     /// Whether a draw that is waiting may take its turn now. `rest::draw_due`, and a window whose shape is moving always may: every
     /// shape it is sent is a frame of an animation the UI draws at the display's rate, and the glass's edge has to be where the UI's
     /// content is.
@@ -844,7 +858,8 @@ impl Win {
     /// the display's rate for the length of the animation (about a quarter of a second), as a window that moves has it
     /// (`geometry_changed`).
     fn draw_due(&self, now: Instant, gap: Duration) -> bool {
-        self.shape_moving(now) || rest::draw_due(self.care, self.stale, self.last_draw.map(|t| now.saturating_duration_since(t)), gap)
+        self.shape_moving(now)
+            || rest::draw_due(self.care, self.stale, self.last_draw.map(|t| now.saturating_duration_since(t)), gap) && self.cost_wait(now).is_none()
     }
 
     /// Whether a lens is on its way while the window has to wait for its new backdrop (`held`: by its own rate, or because the capture
@@ -1019,6 +1034,9 @@ unsafe fn draw(gfx: &Gfx, mon: &Monitor, others: &[&Monitor], w: &mut Win) -> Re
                 super::set_luma(w.hwnd, luma);
             }
             w.stale = false;
+            if !first_draw {
+                w.cost.note(t0.elapsed());
+            }
             (prepared, read.hash)
         }
     };
@@ -1456,7 +1474,7 @@ impl Engine {
             .values()
             // (a window whose shape is moving is not held back: `Win::draw_due`)
             .filter(|w| w.active() && w.dirty && !w.shape_moving(now))
-            .filter_map(|w| rest::draw_wait(w.care, w.stale, w.last_draw.map(|t| now.saturating_duration_since(t)), gap))
+            .filter_map(|w| rest::draw_wait(w.care, w.stale, w.last_draw.map(|t| now.saturating_duration_since(t)), gap).max(w.cost_wait(now)))
             .min()
     }
 
@@ -2467,6 +2485,10 @@ impl Engine {
         }
         if switched_any {
             self.prune_unused_gfx();
+        }
+        let load = if rest::rules_on() { self.wins.values().filter(|w| w.active()).map(|w| w.cost.now()).sum() } else { Duration::ZERO };
+        for w in self.wins.values_mut() {
+            w.load = load;
         }
     }
 
