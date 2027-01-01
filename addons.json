@@ -1724,7 +1724,7 @@
     {
       "id": "rustyicons",
       "name": "Rusty Icons",
-      "version": "0.5.1",
+      "version": "0.7.1",
       "license": "MIT",
       "source": "https://github.com/MrRealORG/rustyicons",
       "by": "community",
@@ -1733,18 +1733,18 @@
       "uninstall": "--uninstall",
       "files": {
         "x64": {
-          "url": "https://github.com/MrRealORG/rustyicons/releases/download/v0.5.1/rustyicons-0.5.1-x64.zip",
-          "sha256": "15fa6302bc12e328eae47530c179ac51a44153f3f4ef7c38eb3fd72c3bd27488",
-          "size": 2711118
+          "url": "https://github.com/MrRealORG/rustyicons/releases/download/v0.7.1/rustyicons-0.7.1-x64.zip",
+          "sha256": "a659fb8122c63135bb778af1da66f0318075b05e43e56881112543372c02f08e",
+          "size": 6481759
         }
       },
-      "icon": "https://raw.githubusercontent.com/MrRealORG/rustyicons/v0.5.1/logo.svg",
+      "icon": "https://raw.githubusercontent.com/MrRealORG/rustyicons/v0.7.1/logo.svg",
       "summary": "Choose which icons to change in rustyfiles and Windows Explorer.",
-      "description": "Browse icon packs or use your own images. The gallery loads previews from Pling. Refresh contacts GNOME Look and KDE Look. Apply downloads a selected online pack from the store or its file hosts and mirrors, including DigitalOcean Spaces, GitHub, GitLab and OpenCode. Your images stay on this PC. Apply installs the RustyIcons theme and can change desktop.ini and folder attributes for five personal folders and your Explorer settings for This PC and the Recycle Bin. HyperGlass processes the desktop locally and may hide the window from screen captures.",
-      "usage": "Open All icons, choose what to change and click Apply on a pack. In Appearance, choose RustyIcons under File and folder icons once. Restore and removal undo Explorer changes and remove the generated theme. Choose Windows to switch back in rustyfiles. Your library, cached packs, backups and WebView2 data remain in %LOCALAPPDATA%\\RustyIcons.",
+      "description": "Browse icon packs or use your own images. The gallery loads previews from Pling. Refresh contacts GNOME Look and KDE Look. Apply downloads a selected online pack from the store or its file hosts and mirrors, including DigitalOcean Spaces, GitHub, GitLab and OpenCode. Your images stay on this PC. Apply installs the RustyIcons theme in rustyfiles. In Explorer it can change desktop.ini and folder attributes for six personal folders and up to 64 other folders you choose. It can also change your icons for This PC, Network and the Recycle Bin. HyperGlass processes the desktop locally and may hide the window from screen captures.",
+      "usage": "Choose what to change under All icons. To include other Explorer folders, select Folder and use Folders → Choose folders. Click Apply on a pack. In rustyfiles, open Appearance → File and folder icons and choose RustyIcons. If the old icons still show, switch to Windows and back. Use + to create or import a pack. Restore and removal undo Explorer changes and remove the generated theme. Choose Windows to switch back in rustyfiles. Your library, cached packs, backups and WebView2 data remain in %LOCALAPPDATA%\\RustyIcons.",
       "screenshots": [
-        "https://raw.githubusercontent.com/MrRealORG/rustyicons/v0.5.1/Explore.png",
-        "https://raw.githubusercontent.com/MrRealORG/rustyicons/v0.5.1/Guide.png"
+        "https://raw.githubusercontent.com/MrRealORG/rustyicons/v0.7.1/Explore.png",
+        "https://raw.githubusercontent.com/MrRealORG/rustyicons/v0.7.1/Guide.png"
       ]
     }
   ]
