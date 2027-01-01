@@ -2878,6 +2878,9 @@ pub fn route_ipc(msg: String, cx: &mut App) {
 /// Time limit for probing a configured startup/Win+E folder before falling back to Home (matches `lib.rs`'s `is_dir_bounded` 2 s cap).
 const STARTUP_PROBE_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// How long the first window waits for the same answer (a disk that is awake gives it in well under a millisecond).
+const FIRST_WINDOW_PROBE_LIMIT: std::time::Duration = std::time::Duration::from_millis(200);
+
 /// Intermediate outcome of [`route_ipc_step`]: either handled immediately or awaiting a background folder probe.
 enum RouteStep {
     Done(bool),
@@ -2887,13 +2890,27 @@ enum RouteStep {
 /// Runs [`verify_local_folder`] off the UI thread with a [`STARTUP_PROBE_LIMIT`] cap so a sleeping drive cannot stall a launch.
 /// On timeout, returns `false` (falling back to Home) while letting the detached probe populate the cache once the drive answers.
 async fn probe_startup_folder_bounded(candidate: PathBuf, cx: &mut AsyncApp) -> bool {
+    probe_startup_folder_within(STARTUP_PROBE_LIMIT, candidate, cx).await
+}
+
+/// Asks about the folder rustyfiles starts in before the first window is made, so that the window opens there. It opened on Home and
+/// moved to the folder a moment later, seen at every Win+E that started the program (Discord, 2027-01-01). A folder that does not answer
+/// within [`FIRST_WINDOW_PROBE_LIMIT`] (a sleeping drive) does not hold the window up: it opens on Home and follows, as before.
+pub(crate) async fn know_startup_folder(cx: &mut AsyncApp) {
+    let Some(candidate) = cx.update(|cx| startup_folder_candidate(cx.global::<crate::settings::Settings>())) else { return };
+    if cached_startup_folder(&candidate).is_none() {
+        probe_startup_folder_within(FIRST_WINDOW_PROBE_LIMIT, candidate, cx).await;
+    }
+}
+
+async fn probe_startup_folder_within(limit: std::time::Duration, candidate: PathBuf, cx: &mut AsyncApp) -> bool {
     let probe = candidate.clone();
     let probe_task = cx.background_spawn(async move {
         let ok = verify_local_folder(&probe);
         store_startup_folder_check(probe, ok);
         ok
     });
-    let timeout = cx.background_executor().timer(STARTUP_PROBE_LIMIT);
+    let timeout = cx.background_executor().timer(limit);
     match futures::future::select(probe_task, timeout).await {
         futures::future::Either::Left((ok, _)) => ok,
         futures::future::Either::Right((_, pending)) => {
