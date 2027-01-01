@@ -235,6 +235,10 @@ fn git_base(root: &Path) -> Command {
         .current_dir(root)
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0")
+        // Keep Git's messages in English (branch counts, checkout conflicts, unmerged branch checks, progress lines) without changing character encoding.
+        .env("LC_MESSAGES", "C")
+        .env_remove("LC_ALL")
+        .env_remove("LANGUAGE")
         // `git config` would list this file instead of the settings the other commands use
         .env_remove("GIT_CONFIG")
         .stdin(Stdio::null())
@@ -2066,5 +2070,23 @@ u UU N... 100644 100644 100644 100644 a b c conflict.txt\0\
         assert_eq!(got.len(), 2);
         assert_eq!(rel_inside(Path::new(r"C:\r"), Path::new(r"c:\R\a\b")).as_deref(), Some("a/b"));
         assert_eq!(rel_inside(Path::new(r"C:\r"), Path::new(r"C:\rx")), None);
+    }
+
+    #[test]
+    fn git_commands_ask_git_for_english_messages() {
+        let cmd = git_base(Path::new("."));
+        let envs: Vec<(&std::ffi::OsStr, Option<&std::ffi::OsStr>)> = cmd.get_envs().collect();
+        assert!(
+            envs.contains(&(std::ffi::OsStr::new("LC_MESSAGES"), Some(std::ffi::OsStr::new("C")))),
+            "LC_MESSAGES is C so git prints English",
+        );
+        assert!(
+            envs.contains(&(std::ffi::OsStr::new("LC_ALL"), None)),
+            "LC_ALL is removed so it cannot override LC_MESSAGES",
+        );
+        assert!(
+            envs.contains(&(std::ffi::OsStr::new("LANGUAGE"), None)),
+            "LANGUAGE is removed so GNU gettext cannot override LC_MESSAGES",
+        );
     }
 }
