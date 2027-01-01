@@ -1777,7 +1777,7 @@ const KEPT_TIFF: u8 = 12;
 
 /// Whether `path` has the name of a video our own engine makes the picture of (`rustdecoder::container::EXTENSIONS`).
 fn is_video_name(path: &Path) -> bool {
-    const EXTS: [&str; 16] = ["mp4", "m4v", "mov", "3gp", "3g2", "mkv", "webm", "ts", "m2ts", "mts", "avi", "mpg", "mpeg", "m2v", "vob", "mxf"];
+    const EXTS: [&str; 17] = ["mp4", "m4v", "mov", "3gp", "3g2", "lrf", "mkv", "webm", "ts", "m2ts", "mts", "avi", "mpg", "mpeg", "m2v", "vob", "mxf"];
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| EXTS.iter().any(|x| e.eq_ignore_ascii_case(x)))
 }
 
