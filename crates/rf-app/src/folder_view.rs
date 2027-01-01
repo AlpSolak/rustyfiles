@@ -8967,9 +8967,11 @@ impl FolderView {
         let visual = match app_badge.then(|| self.parent_of(ei).map(|d| d.to_path_buf())).flatten() {
             Some(dir) => {
                 let ent = self.entries[ei as usize].clone();
-                match self.images.update(cx, |c, cx| c.windows_icon(&dir, &ent, 32, cx)) {
+                let mark = (visual_px * 0.2).max(px(16.));
+                // (at the screen's pixels it is drawn at: one of 32 px was stretched on large tiles and shrunk on small ones, issue 8896)
+                let icon_px = crate::image_cache::ui_px(f32::from(mark).ceil() as u32);
+                match self.images.update(cx, |c, cx| c.windows_icon(&dir, &ent, icon_px, cx)) {
                     Some(icon) => {
-                        let mark = (visual_px * 0.2).max(px(16.));
                         let inset = (mark * 0.2).max(px(2.));
                         let left = (visual_px + pic.0) / 2. - mark - inset;
                         let top = (visual_px + pic.1) / 2. - mark - inset;
