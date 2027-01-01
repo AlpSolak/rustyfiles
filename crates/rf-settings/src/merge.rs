@@ -235,11 +235,11 @@ fn save_changes(path: &Path, mine: &Table, ch: Vec<Change>) -> Saved {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    // write-then-rename so a crash never leaves a half-written file; a name of its own per write
+    // write, flush, then rename, so that neither a crash nor a blue screen leaves a half-written file; a name of its own per write
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = path.with_extension(format!("toml.{}.{}.tmp", std::process::id(), n));
-    if std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, path).is_ok() {
+    if rf_core::write_flushed(&tmp, text).is_ok() && std::fs::rename(&tmp, path).is_ok() {
         if replaced { Saved::ReplacedBroken } else { Saved::Wrote }
     } else {
         let _ = std::fs::remove_file(&tmp);
