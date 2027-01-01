@@ -3327,6 +3327,12 @@ fn click_opens_tab(on: bool, dialog: bool, front: &Location, to: &Location, this
     on && !dialog && !one_tab_per_window(to) && !same_place(front, to, this_pc_opens_home)
 }
 
+/// With `pages_in_new_tab` on: whether the page `to` gets a tab of its own, with `front` in the tab in front. One of these pages in front
+/// keeps its tab too: Settings took the Recycle Bin's (issue 8575).
+fn page_wants_own_tab(front: &Location, to: &Location) -> bool {
+    matches!(to, Location::Settings | Location::RecycleBin | Location::Downloads) && *front != Location::Home && front != to
+}
+
 /// Whether Ctrl+click on a place of the sidebar may open it in the other pane of a split tab and not in a new tab: the setting `on` is
 /// the one for Ctrl+double-click in the list. The pages a window has once keep their tab.
 fn ctrl_click_goes_across(on: bool, to: &Location) -> bool {
@@ -6972,11 +6978,8 @@ impl Workspace {
             return;
         }
         // Settings, the Recycle Bin and hyperdownload's page (issue 8575) in a tab of their own when the setting says so, unless the tab
-        // in front shows nothing to keep: Home, or one of these pages (issue 386: "prevent the user from losing their current position")
-        if matches!(loc, Location::Settings | Location::RecycleBin | Location::Downloads)
-            && cx.global::<crate::settings::Settings>().pages_in_new_tab
-            && !matches!(self.active_tab().read(cx).location(), Location::Home | Location::Settings | Location::RecycleBin | Location::Downloads)
-        {
+        // in front shows Home or the page itself (issue 386: "prevent the user from losing their current position")
+        if cx.global::<crate::settings::Settings>().pages_in_new_tab && page_wants_own_tab(self.active_tab().read(cx).location(), &loc) {
             let (from, count) = (self.tabs[self.active].left.entity_id(), self.tabs.len());
             self.open_tab_beside(loc, None, true, window, cx);
             // (only a tab made for it: a page that is open once per window may have come to the front instead)
@@ -18483,6 +18486,19 @@ mod launch_tests {
         assert_eq!(startup_folder(&prefs), None);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_page_in_its_own_tab_does_not_take_another_pages() {
+        use super::page_wants_own_tab;
+        let folder = Location::Path(PathBuf::from(r"C:\Docs"));
+        assert!(page_wants_own_tab(&folder, &Location::Settings));
+        // issue 8575: Settings opened in the Recycle Bin's tab
+        assert!(page_wants_own_tab(&Location::RecycleBin, &Location::Settings));
+        assert!(page_wants_own_tab(&Location::Settings, &Location::Downloads));
+        assert!(!page_wants_own_tab(&Location::Home, &Location::Settings));
+        assert!(!page_wants_own_tab(&Location::RecycleBin, &Location::RecycleBin));
+        assert!(!page_wants_own_tab(&Location::RecycleBin, &folder));
     }
 
     #[test]
