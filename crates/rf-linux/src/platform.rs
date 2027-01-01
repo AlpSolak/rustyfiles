@@ -3328,6 +3328,47 @@ pub mod git {
         status.dirs.get(&child).copied()
     }
 
+    /// What every child of one listed folder shares, worked out once for the folder instead of
+    /// once per row: the folder's repo-relative path, and the untracked / ignored state its
+    /// children inherit when the folder is, or lies inside, a collapsed untracked / ignored
+    /// folder. A row then costs one join and at most two map lookups (its own entry, then the
+    /// folder aggregate), where asking [`state_for_child`] per row also re-derived the relative
+    /// path and hashed the child and every ancestor of it again, every frame.
+    pub struct ChildStates {
+        rel: Option<PathBuf>,
+        inherited: Option<FileState>,
+    }
+
+    /// The shared half of [`state_for_child`] for the children of `dir`; pair with
+    /// [`state_for_child_in`] for each entry name in it.
+    pub fn child_states(status: &GitStatus, dir: &Path) -> ChildStates {
+        let rel = rel_to(&status.root, dir);
+        // Inside a collapsed untracked / ignored folder? The nearest such ancestor of the
+        // folder itself (the folder included) is what every child inherits.
+        let inherited = rel.as_deref().and_then(|rel| {
+            rel.ancestors()
+                .take_while(|a| !a.as_os_str().is_empty())
+                .find_map(|a| match status.files.get(a) {
+                    Some(&s @ (FileState::Untracked | FileState::Ignored)) => Some(s),
+                    _ => None,
+                })
+        });
+        ChildStates { rel, inherited }
+    }
+
+    /// [`state_for_child`] for an entry `name` (a single entry name, as listed) in the folder
+    /// `children` was made for.
+    pub fn state_for_child_in(status: &GitStatus, children: &ChildStates, name: &str) -> Option<FileState> {
+        let child = children.rel.as_deref()?.join(name);
+        if let Some(&s) = status.files.get(&child) {
+            return Some(s);
+        }
+        if let Some(s) = children.inherited {
+            return Some(s);
+        }
+        status.dirs.get(&child).copied()
+    }
+
     /// The different states the direct children of `dir` show, found from the status alone.
     pub fn states_in(status: &GitStatus, dir: &Path) -> Vec<FileState> {
         let Some(rel) = rel_to(&status.root, dir) else { return Vec::new() };
