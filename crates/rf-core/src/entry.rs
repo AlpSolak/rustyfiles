@@ -505,12 +505,19 @@ pub fn fold_search(s: &str) -> String {
 /// walks past (measured on 200,000 names, plain ASCII: 205 ns a name before the searches shared one folding, 255 ns through a
 /// text first, 28 ns this way; names with Turkish letters: 335, 590 and 470 ns).
 pub fn fold_search_chars(s: &str) -> Vec<char> {
-    if s.is_ascii() {
-        return s.bytes().map(|b| b.to_ascii_lowercase() as char).collect();
-    }
     let mut out = Vec::new();
-    fold_unicode(s, |c| if !unseen_mark(c) { out.push(plain_letter(c)); });
+    fold_search_chars_into(s, &mut out);
     out
+}
+
+/// [`fold_search_chars`] into `out` (its old characters go, the space it has stays), for a caller that folds many names with one buffer.
+pub fn fold_search_chars_into(s: &str, out: &mut Vec<char>) {
+    out.clear();
+    if s.is_ascii() {
+        out.extend(s.bytes().map(|b| b.to_ascii_lowercase() as char));
+    } else {
+        fold_unicode(s, |c| if !unseen_mark(c) { out.push(plain_letter(c)); });
+    }
 }
 
 /// The marks between letters that show nothing: the half-space (U+200C), which Persian is written with and without ("می‌خواهم",
@@ -624,6 +631,19 @@ mod fold_tests {
         // the matcher's form is the same folding, letter for letter
         for name in ["Report (copy).DOCX", "Şarkı.mp3", "IŞIK.txt", "ٱلْكِتَاب.pdf", "cafe\u{0301}.pdf", ""] {
             assert_eq!(fold_search_chars(name).into_iter().collect::<String>(), fold_search(name), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn folding_into_a_kept_buffer_gives_the_same_characters_every_time() {
+        // one buffer, reused for a long name, a short one, then a long one again: no old characters
+        // are left behind and the space it grew to is kept
+        let mut out = vec!['x'; 64];
+        let space = out.capacity();
+        for name in ["Şarkı listesi.mp3", "IŞIK.txt", "ٱلْكِتَاب.pdf", "Report.DOCX", "cafe\u{0301}.pdf", ""] {
+            fold_search_chars_into(name, &mut out);
+            assert_eq!(out, fold_search_chars(name), "{name:?}");
+            assert!(out.capacity() >= space, "{name:?}");
         }
     }
 
