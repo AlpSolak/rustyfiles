@@ -231,7 +231,7 @@ fn save_changes(path: &Path, mine: &Table, ch: Vec<Change>) -> Saved {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    // write-then-rename so a crash never leaves a half-written file; a name of its own per write
+    // write, flush, then rename, so that neither a crash nor a blue screen leaves a half-written file; a name of its own per write
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = path.with_extension(format!("toml.{}.{}.tmp", std::process::id(), n));
@@ -251,13 +251,8 @@ fn save_changes(path: &Path, mine: &Table, ch: Vec<Change>) -> Saved {
 
 fn replace_settings(path: &Path, tmp: &Path, text: &str, backup: Option<&Path>) -> std::io::Result<()> {
     use std::fs::File;
-    use std::io::Write;
 
-    // After a system crash the new name can survive while the contents are still in memory (issue 8850).
-    let mut file = File::create(tmp)?;
-    file.write_all(text.as_bytes())?;
-    file.sync_all()?;
-    drop(file);
+    rf_core::write_flushed(tmp, text)?;
     if let Some(backup) = backup {
         // Keep the original in place until both writes succeed, even if it needs repairing.
         let mut original = File::open(path)?;

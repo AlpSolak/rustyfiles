@@ -55,6 +55,16 @@ pub fn corrupt_backup_path(path: &std::path::Path) -> std::path::PathBuf {
     path.with_file_name(name)
 }
 
+/// Writes `bytes` to `path` and waits until they are on the disk: for the temporary file that is then renamed over a file the user
+/// must not lose. WHY: the rename can reach the disk before the data does. When Windows stopped with a blue screen in between, the
+/// settings file had its new name and its length but only zeros in it, and every setting was back at its default (issue 8850).
+pub fn write_flushed(path: &std::path::Path, bytes: impl AsRef<[u8]>) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut f = std::fs::File::create(path)?;
+    f.write_all(bytes.as_ref())?;
+    f.sync_all()
+}
+
 /// Reads a small config file, retrying briefly on transient errors (antivirus / sync tools
 /// holding it open) so a passing lock is not mistaken for a broken file.
 pub fn read_config(path: &std::path::Path) -> std::io::Result<String> {
